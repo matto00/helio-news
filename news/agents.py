@@ -62,6 +62,7 @@ def timings_report() -> str:
     lines.append(f"·   {'TOTAL':11} {'':3}         {total:7.1f}s")
     return "\n".join(lines)
 
+from . import cache as _cache
 from . import history as _history
 from .enrichers import coverage as _coverage
 from .enrichers import history as _history_enricher
@@ -97,6 +98,13 @@ class Ollama:
         options: dict = {"num_ctx": self.num_ctx} if self.num_ctx else {}
         if self.num_predict:
             options["num_predict"] = self.num_predict
+        # Keyed on the FIRST attempt's options: the temp-0 retry is a fallback
+        # within one logical call, so its answer is stored under this key and a
+        # resumed run replays it without repeating the failed attempt.
+        ck = _cache.key(model, system, user, {**options, "temperature": temperature}, think)
+        hit = _cache.get(ck)
+        if hit is not None:
+            return hit
         for attempt in range(2):
             options["temperature"] = temperature if attempt == 0 else 0.0
             payload: dict = {
@@ -121,9 +129,18 @@ class Ollama:
             resp.raise_for_status()
             content = resp.json().get("message", {}).get("content", "")
             try:
-                return json.loads(content)
+                parsed = json.loads(content)
             except json.JSONDecodeError:
                 continue
+            # A generation that runs to the num_predict cap can still emit a
+            # parseable-but-empty `{}` — a failure in disguise, not a real
+            # answer. Caching it would turn a loud multi-minute failure into a
+            # silent, permanently-empty day on every replay (only --fresh
+            # would break the loop). Re-issuing a call that legitimately
+            # returned `{}` costs one HTTP call; caching a failure costs a day.
+            if parsed:
+                _cache.put(ck, parsed)
+            return parsed
         return {}
 
 

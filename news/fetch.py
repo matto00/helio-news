@@ -10,6 +10,8 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import json
+import os
 import re
 import sys
 import time
@@ -20,6 +22,8 @@ from pathlib import Path
 import feedparser
 import requests
 import yaml
+
+from . import cache as _cache
 
 # feedparser.parse(url) fetches via urllib with NO timeout — one stalled feed
 # (2026-09-22: a CloudFront host that accepted the TLS connection and never
@@ -49,6 +53,9 @@ CONFIG_PATH = Path(__file__).resolve().parent.parent / "config" / "outlets.yaml"
 # doesn't re-scrape the same URLs. `state/` is already gitignored.
 BODY_CACHE = Path(__file__).resolve().parent.parent / "state" / "bodies"
 
+# The day's frozen article set, inside cache.day_dir() — see fetch_all().
+SNAPSHOT_NAME = "articles.json"
+
 
 @dataclass
 class Article:
@@ -73,6 +80,28 @@ class Article:
             "summary": self.summary,
             "matched": ", ".join(self.matched),
         }
+
+    def to_dict(self) -> dict:
+        """Full round-trip form for the day's snapshot — unlike as_row(), which
+        is the lossy shape a helio table wants."""
+        return {
+            "title": self.title, "url": self.url, "source": self.source,
+            "topic": self.topic, "weight": self.weight,
+            "published": self.published.isoformat() if self.published else None,
+            "summary": self.summary, "matched": list(self.matched),
+            "image_url": self.image_url, "body": self.body,
+        }
+
+    @classmethod
+    def from_dict(cls, d: dict) -> "Article":
+        published = d.get("published")
+        return cls(
+            title=d["title"], url=d["url"], source=d["source"], topic=d["topic"],
+            weight=float(d["weight"]),
+            published=datetime.fromisoformat(published) if published else None,
+            summary=d.get("summary", ""), matched=list(d.get("matched", [])),
+            image_url=d.get("image_url", ""), body=d.get("body", ""),
+        )
 
 
 # ── lead images ───────────────────────────────────────────────────────────────
@@ -200,8 +229,7 @@ def _watchlist_matches(text: str, watchlist: dict) -> list[str]:
     return hits
 
 
-def fetch_all(config: dict | None = None) -> list[Article]:
-    config = config or load_config()
+def _fetch_fresh(config: dict) -> list[Article]:
     lookback = timedelta(hours=config.get("defaults", {}).get("lookback_hours", 30))
     cutoff = datetime.now(timezone.utc) - lookback
     watchlist = config.get("watchlist", {})
@@ -237,6 +265,35 @@ def fetch_all(config: dict | None = None) -> list[Article]:
     articles.sort(key=lambda a: a.published or datetime.min.replace(tzinfo=timezone.utc),
                   reverse=True)
     return articles
+
+
+def fetch_all(config: dict | None = None) -> list[Article]:
+    """The day's articles, frozen on first fetch.
+
+    A resumed run MUST see the identical article set: triage's prompt embeds
+    this list, so a re-fetch (381 vs 385 articles on 2026-09-22) would change
+    its cache key and cascade a miss through every downstream pass. Use
+    `--fresh` to start a clean day."""
+    config = config or load_config()
+    snapshot = _cache.day_dir() / SNAPSHOT_NAME
+    try:
+        rows = json.loads(snapshot.read_text(encoding="utf-8"))
+        arts = [Article.from_dict(r) for r in rows]
+        print(f"· reusing today's {len(arts)}-article snapshot", file=sys.stderr)
+        return arts
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        pass
+    arts = _fetch_fresh(config)
+    print(f"· fetched {len(arts)} fresh articles", file=sys.stderr)
+    try:
+        snapshot.parent.mkdir(parents=True, exist_ok=True)
+        # The pid keeps two concurrent writers from colliding on one tmp name.
+        tmp = snapshot.with_suffix(f".json.{os.getpid()}.tmp")
+        tmp.write_text(json.dumps([a.to_dict() for a in arts]), encoding="utf-8")
+        tmp.replace(snapshot)
+    except (OSError, TypeError, ValueError):
+        pass
+    return arts
 
 
 # ── full-text hydration ─────────────────────────────────────────────────────────
@@ -330,7 +387,11 @@ def main(argv: list[str] | None = None) -> int:
     if args.check:
         return 1 if check_feeds() else 0
 
-    arts = fetch_all()
+    # Deliberately bypass fetch_all's snapshot: freezing the day's article set
+    # is a property of a RUN, not of any process that happens to call this. A
+    # developer eyeballing feeds ahead of the unattended run must not freeze
+    # the set that run then builds its whole day from.
+    arts = _fetch_fresh(load_config())
     print(f"Fetched {len(arts)} fresh articles.\n")
     for a in arts[: args.limit]:
         tag = f" [{', '.join(a.matched)}]" if a.matched else ""
