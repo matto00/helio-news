@@ -1,13 +1,6 @@
 from datetime import datetime, timezone
 
-import pytest
-
 from news import cache, fetch
-
-
-@pytest.fixture(autouse=True)
-def tmp_cache_root(tmp_path, monkeypatch):
-    monkeypatch.setattr(cache, "CACHE_ROOT", tmp_path / "cache")
 
 
 def _article(url="https://example.com/a"):
@@ -69,3 +62,14 @@ def test_a_wrong_shape_list_snapshot_falls_back_to_fetching(monkeypatch):
     snapshot = cache.day_dir() / fetch.SNAPSHOT_NAME
     snapshot.write_text("[1, 2, 3]", encoding="utf-8")
     assert len(fetch.fetch_all({})) == 1
+
+
+def test_the_cli_does_not_freeze_the_snapshot(monkeypatch):
+    """A developer running `python -m news.fetch` to eyeball feeds (e.g. at
+    06:50) must not freeze the article set the unattended 07:00 run then
+    builds its whole day from. The CLI should call _fetch_fresh directly,
+    never touching articles.json."""
+    monkeypatch.setattr(fetch, "load_config", lambda: {})
+    monkeypatch.setattr(fetch, "_fetch_fresh", lambda config: [_article()])
+    assert fetch.main([]) == 0
+    assert not (cache.day_dir() / fetch.SNAPSHOT_NAME).exists()

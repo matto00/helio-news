@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import shutil
 from datetime import date
 from pathlib import Path
@@ -50,8 +51,9 @@ def put(k: str, value: dict, day: date | None = None) -> None:
     try:
         d.mkdir(parents=True, exist_ok=True)
         # Write-then-rename: a crash mid-write must not leave a torn entry that
-        # a later run would read back as a "successful" reply.
-        tmp = d / f"{k}.json.tmp"
+        # a later run would read back as a "successful" reply. The pid keeps
+        # two concurrent writers from colliding on the same tmp filename.
+        tmp = d / f"{k}.json.{os.getpid()}.tmp"
         tmp.write_text(json.dumps(value), encoding="utf-8")
         tmp.replace(d / f"{k}.json")
     except (OSError, TypeError, ValueError):

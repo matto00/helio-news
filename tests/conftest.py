@@ -11,6 +11,10 @@ def isolated_cache_root(tmp_path, monkeypatch):
 
     This fixture automatically applies to all tests, ensuring that any test
     calling run.main() or other functions that interact with cache will not
-    affect the deployed checkout's cached entries.
+    affect the deployed checkout's cached entries. Returns the root path for
+    the rare test that needs to touch it directly (e.g. to plant an
+    unexpected entry ahead of a sweep).
     """
-    monkeypatch.setattr(cache, "CACHE_ROOT", tmp_path / "cache")
+    root = tmp_path / "cache"
+    monkeypatch.setattr(cache, "CACHE_ROOT", root)
+    return root

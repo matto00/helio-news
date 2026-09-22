@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import re
 import sys
 import time
@@ -286,7 +287,8 @@ def fetch_all(config: dict | None = None) -> list[Article]:
     print(f"· fetched {len(arts)} fresh articles", file=sys.stderr)
     try:
         snapshot.parent.mkdir(parents=True, exist_ok=True)
-        tmp = snapshot.with_suffix(".json.tmp")
+        # The pid keeps two concurrent writers from colliding on one tmp name.
+        tmp = snapshot.with_suffix(f".json.{os.getpid()}.tmp")
         tmp.write_text(json.dumps([a.to_dict() for a in arts]), encoding="utf-8")
         tmp.replace(snapshot)
     except (OSError, TypeError, ValueError):
@@ -385,7 +387,11 @@ def main(argv: list[str] | None = None) -> int:
     if args.check:
         return 1 if check_feeds() else 0
 
-    arts = fetch_all()
+    # Deliberately bypass fetch_all's snapshot: freezing the day's article set
+    # is a property of a RUN, not of any process that happens to call this. A
+    # developer eyeballing feeds ahead of the unattended run must not freeze
+    # the set that run then builds its whole day from.
+    arts = _fetch_fresh(load_config())
     print(f"Fetched {len(arts)} fresh articles.\n")
     for a in arts[: args.limit]:
         tag = f" [{', '.join(a.matched)}]" if a.matched else ""

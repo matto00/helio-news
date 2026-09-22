@@ -1,16 +1,6 @@
-import json
 from datetime import date
 
-import pytest
-
 from news import cache
-
-
-@pytest.fixture(autouse=True)
-def tmp_cache_root(tmp_path, monkeypatch):
-    """Every test gets its own cache root — never touch the real state/."""
-    monkeypatch.setattr(cache, "CACHE_ROOT", tmp_path / "cache")
-    return tmp_path / "cache"
 
 
 def _key():
@@ -45,7 +35,7 @@ def test_put_then_get_round_trips():
     assert cache.get(_key()) == {"stories": [{"slug": "fed-cut"}]}
 
 
-def test_get_returns_none_on_corrupt_entry(tmp_cache_root):
+def test_get_returns_none_on_corrupt_entry():
     k = _key()
     cache.put(k, {"ok": True})
     (cache.day_dir() / f"{k}.json").write_text("{not json", encoding="utf-8")
@@ -69,15 +59,15 @@ def test_sweep_deletes_other_days_and_keeps_today():
     assert cache.get(_key(), day=yesterday) is None
 
 
-def test_sweep_ignores_a_missing_root(tmp_cache_root):
+def test_sweep_ignores_a_missing_root():
     assert cache.sweep(day=date(2026, 9, 22)) == 0
 
 
-def test_sweep_ignores_unexpected_entries(tmp_cache_root):
-    tmp_cache_root.mkdir(parents=True)
-    (tmp_cache_root / "README").write_text("not a day", encoding="utf-8")
+def test_sweep_ignores_unexpected_entries(isolated_cache_root):
+    isolated_cache_root.mkdir(parents=True)
+    (isolated_cache_root / "README").write_text("not a day", encoding="utf-8")
     assert cache.sweep(day=date(2026, 9, 22)) == 0
-    assert (tmp_cache_root / "README").exists()
+    assert (isolated_cache_root / "README").exists()
 
 
 def test_drop_day_removes_todays_entries():

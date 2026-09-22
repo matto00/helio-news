@@ -132,7 +132,14 @@ class Ollama:
                 parsed = json.loads(content)
             except json.JSONDecodeError:
                 continue
-            _cache.put(ck, parsed)
+            # A generation that runs to the num_predict cap can still emit a
+            # parseable-but-empty `{}` — a failure in disguise, not a real
+            # answer. Caching it would turn a loud multi-minute failure into a
+            # silent, permanently-empty day on every replay (only --fresh
+            # would break the loop). Re-issuing a call that legitimately
+            # returned `{}` costs one HTTP call; caching a failure costs a day.
+            if parsed:
+                _cache.put(ck, parsed)
             return parsed
         return {}
 

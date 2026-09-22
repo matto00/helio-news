@@ -1,14 +1,6 @@
 import json
-from datetime import date
-
-import pytest
 
 from news import agents, cache
-
-
-@pytest.fixture(autouse=True)
-def tmp_cache_root(tmp_path, monkeypatch):
-    monkeypatch.setattr(cache, "CACHE_ROOT", tmp_path / "cache")
 
 
 class FakeResponse:
@@ -63,10 +55,45 @@ def test_empty_fallback_is_not_cached(monkeypatch):
     another.json = lambda: {"message": {"content": "still not json"}}
     _patch_post(monkeypatch, [unparseable, another])
     assert _client().chat_json("m", "sys", "user") == {}
-    assert cache.get(cache.key("m", "sys", "user",
-                               {"num_ctx": 1024,
-                                "num_predict": agents.Ollama.NUM_PREDICT,
-                                "temperature": 0.2}, None)) is None
+    # Assert on the day directory directly rather than reconstructing the key
+    # from options literals: if the key formula's shape ever changes, a
+    # hand-built key would silently assert None on a key nothing wrote,
+    # staying green through a real caching regression.
+    assert list(cache.day_dir().glob("*.json")) == []
+
+
+def test_an_empty_object_result_is_not_cached_and_a_second_call_reissues(monkeypatch):
+    """A runaway generation that hits num_predict can still emit a parseable but
+    empty `{}` — that's a failure in disguise, not a real answer, so it must not
+    be cached: caching it would turn a loud multi-minute failure into a silent,
+    permanently-empty day on every replay until --fresh."""
+    calls = _patch_post(monkeypatch, [FakeResponse({}), FakeResponse({})])
+    assert _client().chat_json("m", "sys", "user") == {}
+    assert len(calls) == 1
+    # No cache entry was written, so a second identical call re-issues the
+    # HTTP request rather than replaying a phantom empty answer.
+    assert _client().chat_json("m", "sys", "user") == {}
+    assert len(calls) == 2
+    assert list(cache.day_dir().glob("*.json")) == []
+
+
+def test_an_unwritable_cache_root_degrades_to_a_miss(monkeypatch):
+    """A cache failure must never abort a run — it degrades to a miss. Deleting
+    the try/except from cache.put would leave every other test green while
+    making an unwritable state/ abort the 07:00 run, so exercise that path
+    directly: chat_json must still return the parsed answer, not raise."""
+    calls = _patch_post(monkeypatch, [FakeResponse({"stories": [1]})])
+    root = cache.day_dir().parent  # == cache.CACHE_ROOT for the patched root
+    root.mkdir(parents=True, exist_ok=True)
+    root.chmod(0o500)
+    try:
+        assert _client().chat_json("m", "sys", "user") == {"stories": [1]}
+        assert len(calls) == 1
+    finally:
+        # Restore permissions so pytest's tmp_path cleanup can remove the
+        # directory tree; a stray 0o500 dir would otherwise resist deletion
+        # and could break later tests.
+        root.chmod(0o700)
 
 
 def test_a_500_is_not_cached_and_the_retry_result_is(monkeypatch):

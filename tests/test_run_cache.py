@@ -6,11 +6,6 @@ from news import cache, run
 
 
 @pytest.fixture(autouse=True)
-def tmp_cache_root(tmp_path, monkeypatch):
-    monkeypatch.setattr(cache, "CACHE_ROOT", tmp_path / "cache")
-
-
-@pytest.fixture(autouse=True)
 def no_pipeline(monkeypatch):
     """main() must not run the real pipeline in a unit test."""
     monkeypatch.setattr(run, "load_config", lambda: {})
