@@ -280,7 +280,7 @@ def fetch_all(config: dict | None = None) -> list[Article]:
         arts = [Article.from_dict(r) for r in rows]
         print(f"· reusing today's {len(arts)}-article snapshot", file=sys.stderr)
         return arts
-    except (OSError, ValueError, KeyError):
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
         pass
     arts = _fetch_fresh(config)
     try:

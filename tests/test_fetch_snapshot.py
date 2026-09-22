@@ -53,3 +53,19 @@ def test_a_corrupt_snapshot_falls_back_to_fetching(monkeypatch):
     fetch.fetch_all({})
     (cache.day_dir() / fetch.SNAPSHOT_NAME).write_text("{not json", encoding="utf-8")
     assert len(fetch.fetch_all({})) == 1
+
+
+def test_a_wrong_shape_object_snapshot_falls_back_to_fetching(monkeypatch):
+    monkeypatch.setattr(fetch, "_fetch_fresh", lambda config: [_article()])
+    fetch.fetch_all({})
+    snapshot = cache.day_dir() / fetch.SNAPSHOT_NAME
+    snapshot.write_text('{"not": "a list"}', encoding="utf-8")
+    assert len(fetch.fetch_all({})) == 1
+
+
+def test_a_wrong_shape_list_snapshot_falls_back_to_fetching(monkeypatch):
+    monkeypatch.setattr(fetch, "_fetch_fresh", lambda config: [_article()])
+    fetch.fetch_all({})
+    snapshot = cache.day_dir() / fetch.SNAPSHOT_NAME
+    snapshot.write_text("[1, 2, 3]", encoding="utf-8")
+    assert len(fetch.fetch_all({})) == 1
