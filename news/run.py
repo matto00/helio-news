@@ -23,6 +23,7 @@ import sys
 from dataclasses import asdict
 from datetime import date
 
+from . import cache as _cache
 from . import enrichers
 from . import history
 from .agents import (Ollama, curate, domain_to_board as _domain_to_board, enrich, layout,
@@ -101,7 +102,6 @@ def build_plan(config: dict):
     passes (sentiment, curator). Returns (plan, articles, curation)."""
     with timed("fetch"):
         articles = fetch_all(config)
-    print(f"· fetched {len(articles)} fresh articles", file=sys.stderr)
     plan = enrich(articles, config, run_day=date.today())
     print(f"· gemma produced {len(plan.stories)} stories", file=sys.stderr)
 
@@ -434,7 +434,16 @@ def main(argv: list[str] | None = None) -> int:
                     help="fetch + gemma only; print plan JSON; no helio calls")
     ap.add_argument("--keep", action="store_true",
                     help="do not delete the previous run's panels/sources")
+    ap.add_argument("--fresh", action="store_true",
+                    help="ignore today's cached model answers and article "
+                         "snapshot; start the day clean")
     args = ap.parse_args(argv)
+
+    # The cache is same-day scratch: yesterday's answers are about yesterday's
+    # news, so they go before anything else runs.
+    _cache.sweep()
+    if args.fresh:
+        _cache.drop_day()
 
     config = load_config()
     plan, articles, curation = build_plan(config)

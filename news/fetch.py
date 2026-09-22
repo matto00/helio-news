@@ -283,6 +283,7 @@ def fetch_all(config: dict | None = None) -> list[Article]:
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
         pass
     arts = _fetch_fresh(config)
+    print(f"· fetched {len(arts)} fresh articles", file=sys.stderr)
     try:
         snapshot.parent.mkdir(parents=True, exist_ok=True)
         tmp = snapshot.with_suffix(".json.tmp")
