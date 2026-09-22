@@ -72,6 +72,17 @@ from .plan_schema import DayPlan, StorySpec
 # ── ollama ────────────────────────────────────────────────────────────────────
 
 
+class EmptyTriageError(RuntimeError):
+    """Triage returned no stories for a non-empty candidate set.
+
+    That is the model failing to answer, not an editorial verdict that nothing
+    happened today — on 2026-09-22 triage ran to the generation cap twice, its
+    truncated JSON parsed as nothing, and the run finished with an empty day
+    that looked exactly like a quiet one. Fail loudly instead: an empty board is
+    the one failure mode nobody notices.
+    """
+
+
 class Ollama:
     # Generation cap per call, kept just inside num_ctx (65536) minus the prompt
     # so context-shift never evicts the prompt. Triage at high effort spends ~28–49k
@@ -1103,6 +1114,12 @@ def enrich(articles: list[Article], config: dict, run_day: date | None = None) -
                          candidates, defaults.get("top_stories", 8), effort.get("triage"),
                          routing=domain_to_board(config),
                          per_section=int(defaults.get("per_section_stories", 2)))
+
+    if candidates and not stories:
+        raise EmptyTriageError(
+            f"triage returned no stories for {len(candidates)} candidate articles; "
+            "the model call failed or its output was unparseable — check the ollama "
+            "log for a generation that hit the token cap without stopping")
 
     # Re-derive which articles belong to each story from content, not from triage's
     # fragile index list (see assign_articles). A story that matches no article is

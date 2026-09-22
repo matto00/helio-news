@@ -26,8 +26,8 @@ from datetime import date
 from . import cache as _cache
 from . import enrichers
 from . import history
-from .agents import (Ollama, curate, domain_to_board as _domain_to_board, enrich, layout,
-                     normalize_domain, sentiment_pass, timed, timings_report)
+from .agents import (EmptyTriageError, Ollama, curate, domain_to_board as _domain_to_board,
+                     enrich, layout, normalize_domain, sentiment_pass, timed, timings_report)
 from .enrichers import briefing
 from .fetch import fetch_all, load_config
 from .helio_client import HelioClient
@@ -446,7 +446,13 @@ def main(argv: list[str] | None = None) -> int:
         _cache.drop_day()
 
     config = load_config()
-    plan, articles, curation = build_plan(config)
+    try:
+        plan, articles, curation = build_plan(config)
+    except EmptyTriageError as exc:
+        # One line in the journal beats a traceback: this failure is always the
+        # same shape, and the ollama log is where the answer actually is.
+        print(f"✗ {exc}", file=sys.stderr)
+        return 1
 
     if args.plan_only:
         print(json.dumps({**plan_to_dict(plan), "curation": curation}, indent=2))
