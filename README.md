@@ -178,6 +178,15 @@ Schedule it: see `deploy/news.service` (installs as a systemd *user* timer).
   "candidate"), and the weekly recap's `recap.lookback_days`/`max_stories`.
   Stored under `state/history/` (gitignored), one JSON file per day, written
   only on real runs — never `--plan-only`.
+- **Same-day run cache:** `state/cache/<day>/` holds one JSON file per model
+  answer (keyed by a hash of model + prompt + options) plus the day's frozen
+  article snapshot (`articles.json` — the RSS fetch varies run to run, and
+  without freezing it a re-fetch would change triage's input and miss every
+  downstream cache key). Re-running on the same day replays every cached
+  answer instead of reissuing it to ollama, so a run that died partway through
+  resumes by redoing only the work that didn't finish or didn't parse — a
+  failure is never itself cached. Stale days are swept at the next run's
+  startup; `--fresh` drops today's cache first for a clean run.
 
 ### Gotchas worth knowing
 
