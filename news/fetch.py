@@ -18,7 +18,30 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import feedparser
+import requests
 import yaml
+
+# feedparser.parse(url) fetches via urllib with NO timeout — one stalled feed
+# (2026-09-22: a CloudFront host that accepted the TLS connection and never
+# answered) hung the whole daily run indefinitely. Fetch with a bounded timeout
+# ourselves and hand feedparser the bytes; a dead feed just yields no entries.
+FEED_TIMEOUT = (10, 30)  # connect, read seconds
+
+
+def _parse_feed(url: str):
+    try:
+        resp = requests.get(url, timeout=FEED_TIMEOUT,
+                            headers={"User-Agent": feedparser.USER_AGENT})
+        resp.raise_for_status()
+    except requests.RequestException as exc:
+        print(f"! feed {url}: {exc}", file=sys.stderr)
+        parsed = feedparser.parse(b"")
+        parsed["bozo"], parsed["bozo_exception"] = 1, exc
+        return parsed
+    parsed = feedparser.parse(resp.content, response_headers=dict(resp.headers))
+    parsed["status"] = resp.status_code
+    return parsed
+
 
 CONFIG_PATH = Path(__file__).resolve().parent.parent / "config" / "outlets.yaml"
 
@@ -188,7 +211,7 @@ def fetch_all(config: dict | None = None) -> list[Article]:
     for topic, group in config.get("feeds", {}).items():
         weight = float(group.get("weight", 1.0))
         for src in group.get("sources", []):
-            parsed = feedparser.parse(src["url"])
+            parsed = _parse_feed(src["url"])
             for e in parsed.entries:
                 url = (e.get("link") or "").strip()
                 if not url or url in seen:
@@ -281,7 +304,7 @@ def check_feeds(config: dict | None = None) -> int:
     problems = 0
     for topic, group in config.get("feeds", {}).items():
         for src in group.get("sources", []):
-            parsed = feedparser.parse(src["url"])
+            parsed = _parse_feed(src["url"])
             n = len(parsed.entries)
             bozo = getattr(parsed, "bozo", 0)
             status = getattr(parsed, "status", "?")

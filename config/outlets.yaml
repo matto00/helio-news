@@ -36,7 +36,7 @@ defaults:
 # challenger worth A/B-ing on the editorial/extraction passes.
 ollama:
   host: "http://localhost:11434"
-  timeout_seconds: 600      # high-effort reasoning + a big context is slower per call
+  timeout_seconds: 1200     # high-effort triage over 80 candidates took 9m49s on 2026-09-22
   # Context window. gpt-oss is MoE and handles long context well; 64k comfortably
   # fits a 16 GB GPU alongside the 13 GB model. Push toward 131072 only if VRAM
   # headroom allows — the KV cache grows with this.

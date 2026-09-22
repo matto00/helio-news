@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import json
 import re
+import sys
 import time
 from contextlib import contextmanager
 from datetime import date
@@ -71,10 +72,19 @@ from .plan_schema import DayPlan, StorySpec
 
 
 class Ollama:
-    def __init__(self, host: str, timeout: int = 180, num_ctx: int | None = None):
+    # Generation cap per call, kept just inside num_ctx (65536) minus the prompt
+    # so context-shift never evicts the prompt. Triage at high effort spends ~28–49k
+    # tokens; with a q8_0 KV cache gpt-oss looped past 60k and every run hit the
+    # HTTP timeout (2026-09-20..22). A cap makes a runaway end early and fall
+    # through to the temp-0 retry instead of burning the whole timeout.
+    NUM_PREDICT = 60000
+
+    def __init__(self, host: str, timeout: int = 180, num_ctx: int | None = None,
+                 num_predict: int = NUM_PREDICT):
         self.host = host.rstrip("/")
         self.timeout = timeout
         self.num_ctx = num_ctx
+        self.num_predict = num_predict
 
     def chat_json(self, model: str, system: str, user: str, temperature: float = 0.2,
                   think: str | None = None) -> dict:
@@ -85,6 +95,8 @@ class Ollama:
         the final JSON `content`. `num_ctx` (set on the client) is passed as an
         ollama option so long article bodies aren't silently truncated."""
         options: dict = {"num_ctx": self.num_ctx} if self.num_ctx else {}
+        if self.num_predict:
+            options["num_predict"] = self.num_predict
         for attempt in range(2):
             options["temperature"] = temperature if attempt == 0 else 0.0
             payload: dict = {
@@ -100,6 +112,12 @@ class Ollama:
             if think:
                 payload["think"] = think
             resp = requests.post(f"{self.host}/api/chat", json=payload, timeout=self.timeout)
+            # A bare 500 from ollama (no reason logged; seen once mid-run on
+            # 2026-09-22) is transient — retry it like unparseable output rather
+            # than abort an hour-long run.
+            if resp.status_code >= 500 and attempt == 0:
+                print(f"! ollama {resp.status_code} on {model}; retrying", file=sys.stderr)
+                continue
             resp.raise_for_status()
             content = resp.json().get("message", {}).get("content", "")
             try:
