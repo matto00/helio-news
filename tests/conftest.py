@@ -1,0 +1,16 @@
+"""Shared test fixtures for the news pipeline."""
+
+import pytest
+
+from news import cache
+
+
+@pytest.fixture(autouse=True)
+def isolated_cache_root(tmp_path, monkeypatch):
+    """Isolate cache for every test to prevent side effects on real state/cache/.
+
+    This fixture automatically applies to all tests, ensuring that any test
+    calling run.main() or other functions that interact with cache will not
+    affect the deployed checkout's cached entries.
+    """
+    monkeypatch.setattr(cache, "CACHE_ROOT", tmp_path / "cache")
