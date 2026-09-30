@@ -90,6 +90,11 @@ class Ollama:
     # HTTP timeout (2026-09-20..22). A cap makes a runaway end early and fall
     # through to the temp-0 retry instead of burning the whole timeout.
     NUM_PREDICT = 60000
+    # ollama 0.34 changed the server default from 1.1 to 1.0 (i.e. off). With no
+    # penalty, gpt-oss's high-effort thinking at temp 0.2 loops: triage went from
+    # ~24k to ~54k tokens and often ran to NUM_PREDICT, parsing as nothing
+    # (2026-09-20..30). Pin the value the pipeline was tuned under.
+    REPEAT_PENALTY = 1.1
 
     def __init__(self, host: str, timeout: int = 180, num_ctx: int | None = None,
                  num_predict: int = NUM_PREDICT):
@@ -107,6 +112,7 @@ class Ollama:
         the final JSON `content`. `num_ctx` (set on the client) is passed as an
         ollama option so long article bodies aren't silently truncated."""
         options: dict = {"num_ctx": self.num_ctx} if self.num_ctx else {}
+        options["repeat_penalty"] = self.REPEAT_PENALTY
         if self.num_predict:
             options["num_predict"] = self.num_predict
         # Keyed on the FIRST attempt's options: the temp-0 retry is a fallback

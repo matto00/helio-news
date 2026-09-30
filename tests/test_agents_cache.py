@@ -104,3 +104,15 @@ def test_a_500_is_not_cached_and_the_retry_result_is(monkeypatch):
     # Replayed under the FIRST attempt's key, so a resume makes no HTTP call.
     assert _client().chat_json("m", "sys", "user") == {"ok": True}
     assert len(calls) == 2
+
+
+def test_repeat_penalty_is_pinned_on_every_attempt(monkeypatch):
+    # ollama 0.34 dropped the default repeat_penalty from 1.1 to 1.0, and
+    # gpt-oss's high-effort thinking then looped (triage 24k → 54k tokens,
+    # runs to the cap parsed as nothing). Send it explicitly so a server
+    # upgrade can't silently change sampling again.
+    unparseable = FakeResponse(None)
+    unparseable.json = lambda: {"message": {"content": "not json"}}
+    calls = _patch_post(monkeypatch, [unparseable, FakeResponse({"ok": 1})])
+    _client().chat_json("m", "sys", "user")
+    assert [c["options"]["repeat_penalty"] for c in calls] == [1.1, 1.1]
