@@ -8,3 +8,4 @@ venv/
 state/
 *.log
 .playwright-mcp/
+.worktrees/
