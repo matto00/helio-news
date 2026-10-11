@@ -15,6 +15,24 @@ from ..providers import linear
 from . import gitlog, metrics, narrative
 
 
+# Row tones for the oldest-open table. First match wins, so the stricter rule
+# goes first.
+OLDEST_TONES = [
+    {"op": "gt", "value": 90, "tone": "error", "column": "ageDays", "target": "row",
+     "label": "over 90 days"},
+    {"op": "gt", "value": 30, "tone": "warning", "column": "ageDays", "target": "row",
+     "label": "over 30 days"},
+]
+
+
+def _velocity_config(completed: int, lookback_days: int) -> dict:
+    """A reference line at the lookback window's average tickets per week, so a
+    slow or busy week reads against the norm."""
+    weeks = max(lookback_days / 7, 1)
+    avg = round(completed / weeks, 1)
+    return {"referenceLines": [{"value": avg, "label": f"{lookback_days}d avg"}]}
+
+
 def _slug(name: str) -> str:
     return "".join(c.lower() if c.isalnum() else "-" for c in name).strip("-")
 
@@ -68,16 +86,23 @@ async def _build_one_project(config: dict, helio: HelioClient, item: dict, dashb
         output_kind="chart")
     velocity_panel_id = await helio.bind_new_panel(
         dashboard_id, "Velocity", "chart", velocity_type,
-        {"xAxis": "completedAt", "yAxis": "ticketsCompleted"}, chart_type="bar")
+        {"xAxis": "completedAt", "yAxis": "ticketsCompleted"},
+        config=_velocity_config(len(completed), lookback_days), chart_type="bar")
 
-    # avg cycle time
-    cycle_type = await helio.build_shape_pipeline(
-        completed_src, prefix, "cycletime", "single-row",
-        {"mode": "aggregate",
-         "measures": [{"fn": "avg", "field": "cycleTimeDays", "alias": "avgCycleTimeDays"}]},
+    # avg cycle time — helio does the date arithmetic (seconds_between) and the
+    # metric renders it with the duration format ("3d 4h"). Unstarted tickets
+    # have a blank startedAt → null → skipped by avg.
+    cycle_type = await helio.build_steps_pipeline(
+        completed_src, prefix, "cycletime",
+        [{"type": "compute", "config": {
+            "column": "cycleSeconds", "type": "number",
+            "expression": "seconds_between($completedAt, $startedAt)"}},
+         {"type": "aggregate", "config": {"groupBy": [], "aggregations": [
+             {"alias": "avgCycleSeconds", "field": "cycleSeconds", "fn": "avg"}]}}],
         output_kind="metric")
     cycle_time_panel_id = await helio.bind_new_panel(
-        dashboard_id, "Avg Cycle Time (days)", "metric", cycle_type, {"value": "avgCycleTimeDays"})
+        dashboard_id, "Avg Cycle Time", "metric", cycle_type, {"value": "avgCycleSeconds"},
+        config={"format": "duration"})
 
     # open bug count — filter then aggregate; no shape combines the two
     bug_type = await helio.build_steps_pipeline(
@@ -96,7 +121,8 @@ async def _build_one_project(config: dict, helio: HelioClient, item: dict, dashb
         {"measure": "ageDays", "direction": "desc", "n": top_n},
         output_kind="table")
     oldest_panel_id = await helio.bind_new_panel(
-        dashboard_id, "Oldest Open Tickets", "table", oldest_type, {"columns": "title,ageDays"})
+        dashboard_id, "Oldest Open Tickets", "table", oldest_type, {"columns": "title,ageDays"},
+        config={"conditionalFormats": OLDEST_TONES})
 
     # narrative
     commits = gitlog.fetch_recent_subjects(repo_path, narrative_days)

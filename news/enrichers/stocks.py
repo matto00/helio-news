@@ -46,6 +46,20 @@ def _series(ticker: str, rng: str) -> list[tuple[str, float]]:
     return out[-keep:]
 
 
+def _prev_close(ticker: str, session: str) -> float | None:
+    """The last daily close strictly before `session` (YYYY-MM-DD) — the
+    baseline an intraday chart is read against."""
+    df = _history(ticker, "5d", "1d")
+    prior = [float(c) for idx, c in zip(df.index, df["Close"])
+             if c == c and idx.strftime("%Y-%m-%d") < session]
+    return prior[-1] if prior else None
+
+
+def _session_day(ticker: str) -> str | None:
+    df = _history(ticker, "1d", "5m")
+    return df.index[-1].strftime("%Y-%m-%d") if len(df.index) else None
+
+
 def _closes(ticker: str) -> list[float]:
     df = _history(ticker, "3mo", "1d")
     return [float(c) for c in df["Close"] if c == c]
@@ -121,6 +135,17 @@ def build(arg, panel, story):
         if len(series) < 2:
             return None
     xlabel = RANGES[rng][2]
+    # Intraday reads against yesterday's close: a line at it shows at a glance
+    # whether the news took the stock up or down on the day.
+    ref_lines = None
+    if rng == "1d":
+        try:
+            session = _session_day(ticker)
+            prev = _prev_close(ticker, session) if session else None
+        except Exception:
+            prev = None
+        if prev is not None:
+            ref_lines = [{"value": round(prev, 2), "label": "prev close"}]
     return SourceData(
         key=f"stock-{ticker}-{rng}",
         columns=[{"name": xlabel, "type": T_STR},
@@ -131,4 +156,5 @@ def build(arg, panel, story):
         chart_type="line",
         chart_options={"smooth": True, "areaFill": True, "showPoints": False},
         annotation="Source: Yahoo Finance",
+        reference_lines=ref_lines,
     )

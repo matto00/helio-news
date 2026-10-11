@@ -36,11 +36,13 @@ def age_days(created_at: str | None, now: datetime) -> float | None:
 def completed_csv(issues: list[dict]) -> str:
     buf = io.StringIO()
     writer = csv.writer(buf, lineterminator="\n")
-    writer.writerow(["id", "title", "completedAt", "cycleTimeDays"])
+    # startedAt rides along so helio computes cycle time itself
+    # (seconds_between, HEL-1314); a blank cell reads as null (HEL-1408).
+    writer.writerow(["id", "title", "completedAt", "cycleTimeDays", "startedAt"])
     for issue in issues:
         ct = cycle_time_days(issue.get("startedAt"), issue.get("completedAt"))
         writer.writerow([issue["identifier"], issue["title"], issue.get("completedAt", ""),
-                         "" if ct is None else ct])
+                         "" if ct is None else ct, issue.get("startedAt") or ""])
     return buf.getvalue()
 
 

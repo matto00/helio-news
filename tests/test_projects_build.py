@@ -27,6 +27,7 @@ class _FakeHelio:
         self.panels_bound = []
         self.text_panels_added = []
         self.layouts_set = []
+        self.configs = {}
 
     async def create_csv_source(self, name, content):
         self.csv_sources_created.append((name, content))
@@ -45,6 +46,7 @@ class _FakeHelio:
                              *, config=None, chart_type=None):
         panel_id = f"panel-{len(self.panels_bound) + 1}"
         self.panels_bound.append((dashboard_id, title, panel_type, output_type_id, mapping, chart_type, panel_id))
+        self.configs[title] = config
         return panel_id
 
     async def add_text_panel(self, dashboard_id, title, content, markdown=True):
@@ -75,10 +77,10 @@ def test_build_project_boards_builds_five_panels_per_project():
 
     # 2 CSV sources (completed + open) per project x 2 projects
     assert len(helio.csv_sources_created) == 4
-    # velocity (shape) + avg cycle time (shape) + oldest open (shape) = 3 shape pipelines per project
-    assert len(helio.shape_pipelines_built) == 6
-    # open bug count = 1 steps pipeline per project
-    assert len(helio.steps_pipelines_built) == 2
+    # velocity (shape) + oldest open (shape) = 2 shape pipelines per project
+    assert len(helio.shape_pipelines_built) == 4
+    # open bug count + avg cycle time = 2 steps pipelines per project
+    assert len(helio.steps_pipelines_built) == 4
     # 4 pipeline-bound panels (velocity, avg cycle time, open bugs, oldest open)
     # + 1 markdown narrative panel = 5 per project, x2 projects
     assert len(helio.panels_bound) == 8
@@ -94,9 +96,9 @@ def test_build_project_boards_builds_five_panels_per_project():
 
     # The prefix reaching build_shape_pipeline (and, by construction, the
     # pipeline/output-DataType names built from it) must carry the same slug.
-    helio_prefixes = {p for _, p, *_ in helio.shape_pipelines_built[:3]}
+    helio_prefixes = {p for _, p, *_ in helio.shape_pipelines_built[:2]}
     assert helio_prefixes == {"news-proj-helio"}
-    concertino_prefixes = {p for _, p, *_ in helio.shape_pipelines_built[3:]}
+    concertino_prefixes = {p for _, p, *_ in helio.shape_pipelines_built[2:]}
     assert concertino_prefixes == {"news-proj-concertino"}
 
     # Each project gets exactly one set_layout call positioning all 5 of its
@@ -117,6 +119,28 @@ def test_build_project_boards_builds_five_panels_per_project():
         # every item carries real grid coordinates, not None placeholders
         for item in items:
             assert all(isinstance(item[k], int) for k in ("x", "y", "w", "h"))
+
+
+def test_project_panels_use_v09_display_config():
+    helio = _FakeHelio()
+    config = _config()
+    config["projects"]["items"] = config["projects"]["items"][:1]
+    completed = _COMPLETED * 26          # 26 tickets over 90 days ≈ 2.0 / week
+
+    with patch("news.projects.build.linear.fetch_completed", return_value=completed), \
+         patch("news.projects.build.linear.fetch_open", return_value=_OPEN), \
+         patch("news.projects.build.gitlog.fetch_recent_subjects", return_value=[]), \
+         patch("news.projects.build.narrative.project_summary_pass", return_value=""):
+        asyncio.run(build.build_project_boards(config, helio, {"Helio": "dash-helio"}))
+
+    assert helio.configs["Velocity"] == {
+        "referenceLines": [{"value": 2.0, "label": "90d avg"}]}
+    assert helio.configs["Avg Cycle Time"] == {"format": "duration"}
+    tones = helio.configs["Oldest Open Tickets"]["conditionalFormats"]
+    assert [t["tone"] for t in tones] == ["error", "warning"]   # strictest first
+    cycle_steps = next(st for _, _, key, st, _ in helio.steps_pipelines_built
+                       if key == "cycletime")
+    assert cycle_steps[0]["config"]["expression"] == "seconds_between($completedAt, $startedAt)"
 
 
 def test_build_project_boards_skips_disabled():

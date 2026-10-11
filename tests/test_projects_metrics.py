@@ -42,9 +42,9 @@ def test_completed_csv_header_and_rows():
     ]
     csv_text = metrics.completed_csv(issues)
     lines = csv_text.strip().splitlines()
-    assert lines[0] == "id,title,completedAt,cycleTimeDays"
-    assert lines[1] == "HEL-1,Fix the thing,2026-08-03T00:00:00.000Z,2.0"
-    assert lines[2] == "HEL-2,Ship the other thing,2026-08-04T00:00:00.000Z,"
+    assert lines[0] == "id,title,completedAt,cycleTimeDays,startedAt"
+    assert lines[1] == "HEL-1,Fix the thing,2026-08-03T00:00:00.000Z,2.0,2026-08-01T00:00:00.000Z"
+    assert lines[2] == "HEL-2,Ship the other thing,2026-08-04T00:00:00.000Z,,"
 
 
 # ── open_csv ──────────────────────────────────────────────────────────────────

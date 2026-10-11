@@ -45,6 +45,13 @@ class SourceData:
     annotation: str | None = None              # chart: config.annotation — source-attribution footnote
     layout: str | None = None                  # collection: config.layout (grid|list)
     column_order: list[str] | None = None      # table: config.columnOrder (visible cols, in order)
+    # helio v0.9 display config. Each is passed through only for the kinds that
+    # accept it (HEL-1313 400s an unknown key), see panel_config().
+    reference_lines: list[dict] | None = None  # chart: [{value, label?, tone?}] (max 5)
+    reference_bands: list[dict] | None = None  # chart: [{from, to, label?, tone?}] (max 3)
+    conditional_formats: list[dict] | None = None  # metric/table/collection: [{op, value, tone, …}]
+    value_format: str | None = None            # metric/collection: config.format (e.g. "duration")
+    column_formats: dict | None = None         # table: {col: {type, unit?}}
 
     # Pipeline transform steps to apply over the source, in order, as
     # [{"type": "aggregate"|"sort"|…, "config": {…}}]. Default (None) = a single
@@ -81,10 +88,20 @@ class SourceData:
                 cfg["chartOptions"] = {self.chart_type: self.chart_options}
             if self.annotation:
                 cfg["annotation"] = self.annotation
+            if self.reference_lines:
+                cfg["referenceLines"] = self.reference_lines
+            if self.reference_bands:
+                cfg["referenceBands"] = self.reference_bands
         elif self.panel_type == "table":
             # No density: not an Output config key (HEL-1313 400s it).
             if self.column_order:
                 cfg["columnOrder"] = self.column_order
+            if self.column_formats:
+                cfg["columnFormats"] = self.column_formats
+        if self.panel_type in ("metric", "collection") and self.value_format:
+            cfg["format"] = self.value_format
+        if self.panel_type in ("metric", "table", "collection") and self.conditional_formats:
+            cfg["conditionalFormats"] = self.conditional_formats
         return cfg
 
 
