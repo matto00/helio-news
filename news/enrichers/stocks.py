@@ -158,3 +158,41 @@ def build(arg, panel, story):
         annotation="Source: Yahoo Finance",
         reference_lines=ref_lines,
     )
+
+
+def watchlist_heatmap(config: dict, sessions: int = 20):
+    """Board-level: every watchlist ticker's daily % move over the last
+    `sessions` trading days, as a ticker × day heatmap — the market's recent
+    temperature at a glance, regardless of whether today's news named a stock.
+    None when fewer than two tickers return data."""
+    from . import SourceData, T_STR, T_NUM
+
+    tickers = [e["ticker"] for e in config.get("watchlist", {}).get("companies", [])
+               if e.get("ticker") and str(e["ticker"]).lower() != "private"]
+    rows: list[list] = []
+    seen = 0
+    for ticker in tickers:
+        try:
+            df = _history(ticker, "3mo", "1d")
+        except Exception:
+            continue
+        closes = [(idx.strftime("%Y-%m-%d"), float(c))
+                  for idx, c in zip(df.index, df["Close"]) if c == c]
+        moves = [(d, _pct(c, prev)) for (_, prev), (d, c) in zip(closes, closes[1:])]
+        if not moves:
+            continue
+        seen += 1
+        rows += [[d, ticker, pct] for d, pct in moves[-sessions:]]
+    if seen < 2:
+        return None
+    rows.sort(key=lambda r: (r[0], r[1]))      # heatmap columns follow row order
+    return SourceData(
+        key="watchlist-heatmap",
+        columns=[{"name": "date", "type": T_STR}, {"name": "ticker", "type": T_STR},
+                 {"name": "change_pct", "type": T_NUM}],
+        rows=rows,
+        mapping={"xAxis": "date", "series": "ticker", "yAxis": "change_pct"},
+        panel_type="chart",
+        chart_type="heatmap",
+        annotation="Daily % change · Source: Yahoo Finance",
+    )

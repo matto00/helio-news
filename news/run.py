@@ -19,16 +19,19 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import subprocess
 import sys
+import time
 from dataclasses import asdict
 from datetime import date
 
 from . import cache as _cache
 from . import enrichers
 from . import history
+from . import logs, timeseries
 from .agents import (EmptyTriageError, Ollama, curate, domain_to_board as _domain_to_board,
                      enrich, layout, normalize_domain, sentiment_pass, timed, timings_report)
-from .enrichers import briefing
+from .enrichers import briefing, stocks
 from .fetch import fetch_all, load_config
 from .helio_client import HelioClient
 from .history import HistoryEntry, write_day as history_write_day
@@ -393,6 +396,9 @@ async def apply_plan(plan: DayPlan, articles: list, config: dict, curation: dict
             for story in sorted(by_board[name], key=lambda s: s.importance, reverse=True):
                 await _build_story(helio, did, f"{prefix}-{_board_slug(name)}",
                                    story, colors, seen, built)
+            if name == dcfg.get("watchlist_heatmap", "Markets & Business"):
+                await _add_watchlist_heatmap(helio, did, f"{prefix}-{_board_slug(name)}",
+                                             config, built)
             await _finish_board(helio, did, built, config)
             print(f"· '{name}': {len(built)} panels / {len(by_board[name])} stories",
                   file=sys.stderr)
@@ -423,9 +429,98 @@ async def apply_plan(plan: DayPlan, articles: list, config: dict, curation: dict
             built.append({"id": pid, "kind": sd.panel_type, "title": title,
                           "importance": 2, "chart_type": sd.chart_type,
                           "note": "day in review"})
+        # History strip: persistent Outputs that accumulate across days (see
+        # news.timeseries). Fail-soft — a history problem never costs the board.
+        try:
+            built += await _history_views(helio, did, plan, len(all_boards))
+        except Exception as e:
+            print(f"· history views skipped: {type(e).__name__}: {e}", file=sys.stderr)
         await _finish_board(helio, did, built, config)
         print(f"· '{overview_name}': {len(built)} panels / {len(picks)} headliners",
               file=sys.stderr)
+
+
+async def _add_watchlist_heatmap(helio, dashboard_id: str, prefix: str, config: dict,
+                                 built: list[dict]) -> None:
+    """The watchlist's last month of daily moves as one heatmap — a standing
+    panel on the markets board, independent of which stories ran today."""
+    try:
+        sd = stocks.watchlist_heatmap(config)
+    except Exception as e:
+        print(f"· watchlist heatmap skipped: {type(e).__name__}: {e}", file=sys.stderr)
+        return
+    if sd is None:
+        return
+    title = "Watchlist, day by day"
+    pid = await helio.build_bound_panel(dashboard_id, prefix, title, sd)
+    built.append({"id": pid, "kind": "chart", "title": title, "importance": 3,
+                  "chart_type": "heatmap", "note": f"{len(sd.rows)} cells"})
+
+
+def _all_board_names(config: dict) -> list[str]:
+    dcfg = config.get("dashboards", {})
+    pcfg = config.get("projects", {})
+    projects = ([p["name"] for p in pcfg.get("items", []) if p.get("name")]
+                if pcfg.get("enabled") else [])
+    return [dcfg.get("overview", "News Overview")] + list(dcfg.get("sections", {})) + projects
+
+
+def _past_history_days() -> dict[str, list[dict]]:
+    out = {}
+    for f in sorted(history.HISTORY_DIR.glob("*.json")):
+        try:
+            out[f.stem] = json.loads(f.read_text())
+        except (OSError, ValueError):
+            continue
+    return out
+
+
+def _journal() -> str:
+    """This service's own journal, for backfilling the run-health log once."""
+    try:
+        return subprocess.run(
+            ["journalctl", "-u", "news.service", "--since", "-200d", "-o", "short-iso",
+             "--no-pager"], capture_output=True, text=True, timeout=60).stdout
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+
+async def _history_views(helio, dashboard_id: str, plan: DayPlan, boards_total: int) -> list[dict]:
+    """Write today's shape-of-day rows and place the shape + run-health views
+    on the overview. The run-health row itself is written after the run
+    (_record_run), so the strip here shows every run up to the last one."""
+    shape = await timeseries.ensure_log(
+        helio, logs.SHAPE, logs.shape_rows(plan.day, plan.stories), plan.day,
+        backfill=lambda: logs.shape_backfill(_past_history_days()))
+    runs_log = logs.runs_log(boards_total)
+    runs = await timeseries.ensure_log(helio, runs_log, [], plan.day,
+                                       backfill=lambda: logs.runs_backfill(_journal()))
+    return (await timeseries.place_views(helio, dashboard_id, logs.SHAPE, shape)
+            + await timeseries.place_views(helio, dashboard_id, runs_log, runs))
+
+
+def _record_run(config: dict, day: date, status: str, started: float,
+                articles: int, stories: int) -> None:
+    """Append this run to the run-health log, in its own MCP session so a run
+    that died mid-build still records itself. Never raises."""
+    async def _go():
+        names = _all_board_names(config)
+        async with HelioClient.session(config) as helio:
+            page = await helio.call("list_dashboards")
+            ids = {d.get("name"): d["id"] for d in page.get("items", [])}
+            built = 0
+            for name in names:
+                if name in ids and (await helio.get_dashboard(ids[name])).get("panels"):
+                    built += 1
+            row = logs.run_row(day, status, int(time.monotonic() - started),
+                               articles, stories, built, len(names))
+            await timeseries.ensure_log(helio, logs.runs_log(len(names)), [row], day,
+                                        backfill=lambda: logs.runs_backfill(_journal()))
+            print(f"· run health: {status}, {built}/{len(names)} boards", file=sys.stderr)
+    try:
+        asyncio.run(_go())
+    except Exception as e:
+        print(f"· run health not recorded: {type(e).__name__}: {e}", file=sys.stderr)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -445,6 +540,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.fresh:
         _cache.drop_day()
 
+    started = time.monotonic()
     config = load_config()
     try:
         plan, articles, curation = build_plan(config)
@@ -478,7 +574,12 @@ def main(argv: list[str] | None = None) -> int:
     except Exception as e:
         print(f"· history write failed (non-fatal): {e}", file=sys.stderr)
 
-    asyncio.run(apply_plan(plan, articles, config, curation, cleanup=not args.keep))
+    try:
+        asyncio.run(apply_plan(plan, articles, config, curation, cleanup=not args.keep))
+    except BaseException:
+        _record_run(config, plan.day, "failed", started, len(articles), len(plan.stories))
+        raise
+    _record_run(config, plan.day, "ok", started, len(articles), len(plan.stories))
     print(timings_report(), file=sys.stderr)
     print("✅ dashboards refreshed.", file=sys.stderr)
     return 0

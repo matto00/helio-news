@@ -312,6 +312,20 @@ class HelioClient:
             await self._apply_appearance(panel_id, chart_type=chart_type)
         return panel_id
 
+    async def place_output(self, dashboard_id: str, output_id: str, title: str, *,
+                           chart_type: str | None = None) -> str:
+        """Place an existing (persistent) Output on a board — no pipeline work.
+        Used for the history views in news.timeseries, whose Outputs outlive
+        the daily panel cleanup."""
+        placed = await self.call("place_outputs", {
+            "dashboardId": dashboard_id,
+            "items": [{"outputId": output_id, "title": title}],
+        })
+        panel_id = placed["panels"][0]["id"]
+        if chart_type:
+            await self._apply_appearance(panel_id, chart_type=chart_type)
+        return panel_id
+
     # ── dashboard lifecycle ───────────────────────────────────────────────────
     async def set_layout(self, dashboard_id: str, items: list[dict]) -> None:
         """Position panels on the grid via update_dashboard_layout (no-op if the

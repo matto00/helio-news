@@ -12,6 +12,7 @@ from datetime import datetime, timezone
 from ..agents import Ollama
 from ..helio_client import HelioClient
 from ..providers import linear
+from .. import logs, timeseries
 from . import gitlog, metrics, narrative
 
 
@@ -104,16 +105,22 @@ async def _build_one_project(config: dict, helio: HelioClient, item: dict, dashb
         dashboard_id, "Avg Cycle Time", "metric", cycle_type, {"value": "avgCycleSeconds"},
         config={"format": "duration"})
 
-    # open bug count — filter then aggregate; no shape combines the two
-    bug_type = await helio.build_steps_pipeline(
-        open_src, prefix, "openbugs",
-        [{"type": "filter", "config": {"combinator": "AND",
-                                        "conditions": [{"field": "isBug", "operator": "=", "value": "true"}]}},
-         {"type": "aggregate", "config": {"groupBy": [],
-                                           "aggregations": [{"alias": "openBugCount", "field": "id", "fn": "count"}]}}],
-        output_kind="metric")
-    open_bugs_panel_id = await helio.bind_new_panel(
-        dashboard_id, "Open Bugs", "metric", bug_type, {"value": "openBugCount"})
+    # open bugs / open tickets / throughput — persistent history views over the
+    # project's daily pulse log (news.logs), so they carry a sparkline, a
+    # "vs 7d" delta and a trend that survives the daily cleanup.
+    # Fail-soft: a history problem drops these three panels, not the board.
+    pulse = logs.pulse_log(_slug(item["name"]))
+    today = now.date()
+    pulse_panels: dict[str, str] = {}
+    try:
+        pulse_outputs = await timeseries.ensure_log(
+            helio, pulse, [logs.pulse_row(today, completed, open_tickets)], today,
+            backfill=lambda: logs.pulse_backfill(today, completed, lookback_days))
+        pulse_panels = {b["title"]: b["id"] for b in
+                        await timeseries.place_views(helio, dashboard_id, pulse, pulse_outputs)}
+    except Exception as e:
+        print(f"· project '{item['name']}' history views skipped: {type(e).__name__}: {e}",
+              file=sys.stderr)
 
     # oldest open tickets
     oldest_type = await helio.build_shape_pipeline(
@@ -151,16 +158,19 @@ async def _build_one_project(config: dict, helio: HelioClient, item: dict, dashb
         dashboard_id, "What Shipped",
         summary or "_Quiet period — nothing shipped._")
 
-    # Fixed layout — project-pulse always builds exactly these 5 panels in a
+    # Fixed layout — project-pulse always builds exactly these 7 panels in a
     # known, fixed role (unlike the news pipeline's variable per-story panel
     # set), so a static 12-column grid needs no model sizing pass. Narrative
     # spans the top as a header row; velocity takes the left column below it;
     # the two metrics sit side by side in the top-right; oldest-open spans
     # beneath them at the same combined width. Verified no overlaps by hand.
-    await helio.set_layout(dashboard_id, [
+    items = [
         {"panelId": narrative_panel_id, "x": 0, "y": 0, "w": 12, "h": 5},
         {"panelId": velocity_panel_id, "x": 0, "y": 5, "w": 6, "h": 9},
         {"panelId": cycle_time_panel_id, "x": 6, "y": 5, "w": 3, "h": 4},
-        {"panelId": open_bugs_panel_id, "x": 9, "y": 5, "w": 3, "h": 4},
+        {"panelId": pulse_panels.get("Open Bugs"), "x": 9, "y": 5, "w": 3, "h": 4},
         {"panelId": oldest_panel_id, "x": 6, "y": 9, "w": 6, "h": 6},
-    ])
+        {"panelId": pulse_panels.get("Throughput (7-day rolling)"), "x": 0, "y": 15, "w": 9, "h": 8},
+        {"panelId": pulse_panels.get("Open Tickets"), "x": 9, "y": 15, "w": 3, "h": 8},
+    ]
+    await helio.set_layout(dashboard_id, [i for i in items if i["panelId"]])

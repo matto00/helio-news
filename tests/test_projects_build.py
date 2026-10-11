@@ -1,7 +1,29 @@
 import asyncio
 from unittest.mock import patch
 
+import pytest
+
 from news.projects import build
+
+
+@pytest.fixture(autouse=True)
+def _fake_history_views(monkeypatch):
+    """The pulse log's persistent views are news.timeseries' job (tested in
+    test_timeseries); here they just hand back one placed panel per view."""
+    async def ensure_log(helio, log, rows, day, backfill=None):
+        helio.pulse_rows.append(rows)
+        return {v.key: f"out-{log.key}-{v.key}" for v in log.views}
+
+    async def place_views(helio, dashboard_id, log, outputs):
+        out = []
+        for v in log.views:
+            pid = f"panel-hist-{dashboard_id}-{v.key}"
+            helio.history_panels.append((dashboard_id, v.title, pid))
+            out.append({"id": pid, "kind": v.kind, "title": v.title})
+        return out
+
+    monkeypatch.setattr(build.timeseries, "ensure_log", ensure_log)
+    monkeypatch.setattr(build.timeseries, "place_views", place_views)
 
 
 def _config():
@@ -28,6 +50,8 @@ class _FakeHelio:
         self.text_panels_added = []
         self.layouts_set = []
         self.configs = {}
+        self.pulse_rows = []
+        self.history_panels = []
 
     async def create_csv_source(self, name, content):
         self.csv_sources_created.append((name, content))
@@ -65,7 +89,7 @@ _OPEN = [{"identifier": "HEL-2", "title": "Old bug", "priority": 1,
          "createdAt": "2026-08-01T00:00:00.000Z", "labels": {"nodes": [{"name": "Bug"}]}}]
 
 
-def test_build_project_boards_builds_five_panels_per_project():
+def test_build_project_boards_builds_seven_panels_per_project():
     helio = _FakeHelio()
     board_ids = {"Helio": "dash-helio", "Concertino": "dash-concertino"}
 
@@ -79,12 +103,16 @@ def test_build_project_boards_builds_five_panels_per_project():
     assert len(helio.csv_sources_created) == 4
     # velocity (shape) + oldest open (shape) = 2 shape pipelines per project
     assert len(helio.shape_pipelines_built) == 4
-    # open bug count + avg cycle time = 2 steps pipelines per project
-    assert len(helio.steps_pipelines_built) == 4
-    # 4 pipeline-bound panels (velocity, avg cycle time, open bugs, oldest open)
-    # + 1 markdown narrative panel = 5 per project, x2 projects
-    assert len(helio.panels_bound) == 8
+    # avg cycle time = 1 steps pipeline per project
+    assert len(helio.steps_pipelines_built) == 2
+    # 3 freshly-built panels (velocity, avg cycle time, oldest open) + 3
+    # persistent pulse views (open bugs, open tickets, throughput) + 1
+    # narrative = 7 per project, x2 projects
+    assert len(helio.panels_bound) == 6
+    assert len(helio.history_panels) == 6
     assert len(helio.text_panels_added) == 2
+    # one pulse row per project per run
+    assert [len(r) for r in helio.pulse_rows] == [1, 1]
 
     # Source names must match the news-proj-<slug>-src-<key> pattern
     # cleanup_news_resources() sweeps on — a naming typo here would silently
@@ -110,10 +138,11 @@ def test_build_project_boards_builds_five_panels_per_project():
     def _expected_panel_ids(dashboard_id):
         bound = {t[-1] for t in helio.panels_bound if t[0] == dashboard_id}
         text = {t[-1] for t in helio.text_panels_added if t[0] == dashboard_id}
-        return bound | text
+        hist = {t[-1] for t in helio.history_panels if t[0] == dashboard_id}
+        return bound | text | hist
 
     for dashboard_id, items in helio.layouts_set:
-        assert len(items) == 5
+        assert len(items) == 7
         layout_panel_ids = {item["panelId"] for item in items}
         assert layout_panel_ids == _expected_panel_ids(dashboard_id)
         # every item carries real grid coordinates, not None placeholders
@@ -241,4 +270,4 @@ def test_narrative_failure_falls_back_to_quiet_text_not_a_skipped_board():
     assert helio.text_panels_added[0][2] == "_Quiet period — nothing shipped._"
     # and the board still got a full 5-panel layout, not abandoned mid-build
     assert len(helio.layouts_set) == 1
-    assert len(helio.layouts_set[0][1]) == 5
+    assert len(helio.layouts_set[0][1]) == 7

@@ -60,6 +60,7 @@ def test_real_run_writes_history_before_apply_plan():
     with patch.object(run, "build_plan", return_value=(fake_plan, [], {})), \
          patch.object(run, "history_write_day") as write_mock, \
          patch.object(run, "apply_plan", new=lambda *a, **kw: None), \
+         patch.object(run, "_record_run"), \
          patch("asyncio.run"), \
          patch.object(run, "load_config", return_value={}):
         run.main([])
@@ -80,6 +81,7 @@ def test_history_write_failure_is_non_fatal():
     with patch.object(run, "build_plan", return_value=(fake_plan, [], {})), \
          patch.object(run, "history_write_day", side_effect=OSError("disk full")), \
          patch.object(run, "apply_plan", new=lambda *a, **kw: None), \
+         patch.object(run, "_record_run"), \
          patch("asyncio.run") as asyncio_mock, \
          patch.object(run, "load_config", return_value={}):
         result = run.main([])

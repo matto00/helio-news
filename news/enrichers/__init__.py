@@ -84,6 +84,11 @@ class SourceData:
             # chartOptions is keyed BY CHART TYPE ({bar:{…}} / {line:{…}}); a flat
             # dict is silently dropped by the backend. Nest under the final
             # chart_type (which the planner may have overridden via resolve()).
+            # Heatmap/histogram never aggregate and read their own slots, so
+            # the Output itself has to say what it is, not just the panel.
+            if self.chart_type in ("heatmap", "histogram"):
+                cfg["chartType"] = self.chart_type
+                cfg["aggregation"] = None
             if self.chart_options and self.chart_type:
                 cfg["chartOptions"] = {self.chart_type: self.chart_options}
             if self.annotation:
