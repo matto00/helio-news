@@ -24,12 +24,14 @@ is retried.
 
 from __future__ import annotations
 
+import asyncio
 import sys
 from dataclasses import dataclass, field
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 
 PREFIX = "newshist"
 MAX_ROWS = 500          # helio DatasetMaxRows: an append past it is a 400
+AUTO_RUN_WAIT_S = 45.0  # how long to give helio's debounced auto-run after a write
 
 
 @dataclass
@@ -90,8 +92,9 @@ async def ensure_log(helio, log: Log, today_rows: list[list], day: date,
     """Create the log + its views if missing, write today's rows, and return
     {view.key: output_id}. `backfill` (callable → rows) seeds a NEW log with
     whatever past days can be reconstructed; it is never called again."""
-    ctx = await helio.workspace_context()
-    source = next((s for s in ctx.get("dataSources", [])
+    # list_data_sources / list_outputs, not workspace_context: the latter fans
+    # out to ~4 requests per pipeline and trips helio's rate limit.
+    source = next((s for s in await _list_all(helio, "list_data_sources")
                    if s.get("name") == log.source_name), None)
     created = source is None
     if created:
@@ -102,13 +105,16 @@ async def ensure_log(helio, log: Log, today_rows: list[list], day: date,
               file=sys.stderr)
     source_id = source["id"]
 
-    pipelines = {p.get("name"): p for p in ctx.get("pipelines", [])}
+    existing_outputs = {} if created else await _outputs_by_name(helio)
     outputs: dict[str, str] = {}
     fresh: list[str] = []
+    reused: list[str] = []
     for view in log.views:
-        pipe = pipelines.get(log.pipeline_name(view))
-        if pipe and pipe.get("outputs"):
-            output_id = pipe["outputs"][0]["id"]
+        found = existing_outputs.get(log.output_name(view))
+        if found:
+            output_id = found["id"]
+            if found.get("pipelineId"):
+                reused.append(found["pipelineId"])
             # Re-assert the config each run so a change here reaches prod;
             # an unchanged key is tolerated by helio's write validation.
             await helio.call("update_output", {"outputId": output_id, "config": view.config})
@@ -136,7 +142,69 @@ async def ensure_log(helio, log: Log, today_rows: list[list], day: date,
         if isinstance(res, dict) else set()
     for pipeline_id in set(fresh) | (denied - {None}):
         await helio.call("run_pipeline", {"pipelineId": pipeline_id})
+    # An accepted auto-run can still be dropped server-side (skipped while the
+    # pipeline has an active run, or rejected by the per-user run guard during
+    # a busy build) — a missed run means a stale panel and no history point
+    # that day. Wait out the debounce, then run any view that didn't move.
+    written_at = res.get("updatedAt") if isinstance(res, dict) else None
+    pending = [pid for pid in reused if pid not in denied]
+    if written_at and pending:
+        for pipeline_id in await _not_run_since(helio, pending, written_at):
+            print(f"· history: auto-run missed for {pipeline_id}; running it", file=sys.stderr)
+            await helio.call("run_pipeline", {"pipelineId": pipeline_id})
     return outputs
+
+
+def _ts(value: str) -> datetime:
+    return datetime.fromisoformat(value.replace("Z", "+00:00"))
+
+
+async def _not_run_since(helio, pipeline_ids: list[str], since: str,
+                         wait_s: float = AUTO_RUN_WAIT_S, poll_s: float = 5.0) -> list[str]:
+    """The pipelines whose last run is still older than `since` after waiting
+    up to `wait_s` for helio's debounced auto-run."""
+    pending = list(pipeline_ids)
+    waited = 0.0
+    while pending:
+        still = []
+        for pid in pending:
+            last = (await helio.call("get_pipeline", {"pipelineId": pid})).get("lastRunAt")
+            if not last or _ts(last) < _ts(since):
+                still.append(pid)
+        pending = still
+        if not pending or waited >= wait_s:
+            return pending
+        await asyncio.sleep(poll_s)
+        waited += poll_s
+    return pending
+
+
+def _items(page) -> list[dict]:
+    """A list tool's entries, whether it answers with a bare list or a page."""
+    if isinstance(page, list):
+        return page
+    if isinstance(page, dict):
+        for k in ("items", "outputs", "dataSources", "pipelines"):
+            if isinstance(page.get(k), list):
+                return page[k]
+    return []
+
+
+async def _list_all(helio, tool: str) -> list[dict]:
+    """Every entry of a paged list tool ({items, total, limit, offset})."""
+    out: list[dict] = []
+    while True:
+        page = await helio.call(tool, {"limit": 200, "offset": len(out)})
+        batch = _items(page)
+        out += batch
+        total = page.get("total") if isinstance(page, dict) else None
+        if not batch or total is None or len(out) >= total:
+            return out
+
+
+async def _outputs_by_name(helio) -> dict[str, dict]:
+    return {o["name"]: o for o in await _list_all(helio, "list_outputs")
+            if (o.get("name") or "").startswith(f"{PREFIX}_out_")}
 
 
 async def _create_view(helio, log: Log, view: View, source_id: str) -> tuple[str, str]:
