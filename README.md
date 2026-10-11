@@ -104,6 +104,33 @@ invented by a model.
 | `coverage:timeline` | article timestamps | ≥3 distinct hours — shows a story breaking |
 | "This week" (weekly recap) | stored history + today's stories, deterministically aggregated (`news.history.group_entries` collapses a multi-day continuation chain to its peak importance) — no model | always shown, Overview board only |
 | briefing pie/bar/metrics | the day's fetch stats | always (the "at a glance" strip) |
+| "Watchlist, day by day" (heatmap) | every watchlist ticker's daily % move, last 20 sessions (yfinance) | always, Markets & Business board |
+| history views (see below) | persistent logs in helio, one row per day | always — Overview (story mix, run health) and project boards (pulse) |
+
+### History views (persistent, not rebuilt daily)
+
+helio keeps run history per *Output* — metric sparklines, "vs 7d" deltas,
+compare overlays — and deleting a pipeline deletes its Outputs' history. So
+everything above is rebuilt daily and keeps none, by design (today's story
+panels mean nothing tomorrow), while `news/timeseries.py` keeps a handful of
+**logs** that survive the cleanup: a helio dataset source per log that gains
+the day's rows each run, with persistent pipeline + Output *views* over it
+that the write auto-runs. Names are `newshist-*` / `newshist_out_*`, which the
+daily `news-*` / `news_out_*` sweep never matches. A same-day re-run replaces
+that day's rows instead of duplicating them, and each log trims to a sliding
+window because helio **rejects** (does not evict) an append past 500 rows.
+
+| Log (`news/logs.py`) | Rows | Views | Backfill on creation |
+|------|------|-------|----------|
+| `shape` | (date, domain, sentiment, stories), 45 days | domain × day heatmap; sentiment-by-day stacked bar | `state/history/` day-files |
+| `runs` | one per run: status, duration, articles, stories, boards built, 180 days | last-run duration (duration format, slow/timeout tones, vs previous run); boards built (error tone on a partial build); run time per day with timeout line + slow band | the service journal |
+| `pulse-<project>` | one per day: open tickets, open bugs, previous UTC day's completions, 365 days | Open Bugs / Open Tickets metrics (sparkline + vs 7d); 7-day rolling throughput line | Linear completions (open counts unknown → null) |
+
+The run-health row is written after the build in its own MCP session, so a
+run that dies mid-build still records itself as `failed`. To change a view,
+edit it in `news/logs.py`: its Output config is re-asserted every run, but its
+*steps* are fixed at creation — change a view's `key` to get a new pipeline
+(the old one, and its history, stays until deleted by hand).
 
 Stocks are gated to breaking news (`stocks.breaking_only` in the config) — a
 ticker earns a chart when the news is *moving* it, not every day.
@@ -189,6 +216,12 @@ Schedule it: see `deploy/news.service` (installs as a systemd *user* timer).
   startup; `--fresh` drops today's cache first for a clean run.
 
 ### Gotchas worth knowing
+
+- **Output config keys are validated per kind (helio HEL-1313).** Any key outside
+  the kind's set is a hard 400 that aborts the run *after* cleanup has emptied the
+  boards — that is how Oct 9–11 2026 went dark (collection `baseType`, table
+  `density`). `tests/test_output_config_keys.py` mirrors helio's
+  `OutputConfigValidation.KnownKeys`; update it alongside helio.
 
 - **Chart types need a full appearance object.** Setting `chartType` via
   `update_panel_appearance` requires resending a *complete* `ChartAppearance`;
