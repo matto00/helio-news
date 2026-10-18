@@ -22,6 +22,18 @@ class _StubCalls:
         return self.responses.get(tool, {})
 
 
+def _list_responses(ctx: dict) -> dict:
+    """The flat list-tool answers cleanup_news_resources reads, from a
+    workspace-context-shaped fixture (pipelines carry their outputs)."""
+    outputs = [{**o, "pipelineId": p["id"]}
+               for p in ctx["pipelines"] for o in p.get("outputs", [])]
+    return {
+        "list_pipelines": [{"id": p["id"], "name": p["name"]} for p in ctx["pipelines"]],
+        "list_outputs": {"items": outputs, "total": len(outputs)},
+        "list_data_sources": {"items": ctx["dataSources"], "total": len(ctx["dataSources"])},
+    }
+
+
 def _client(stub: _StubCalls) -> HelioClient:
     client = HelioClient.__new__(HelioClient)
     client.call = stub
@@ -40,7 +52,7 @@ def test_cleanup_news_resources_skips_pipeline_still_bound_to_a_panel():
         ],
     }
     stub = _StubCalls(
-        responses={"get_workspace_context": ctx},
+        responses=_list_responses(ctx),
         failures={
             ("delete_pipeline", "pipe-1"): (
                 "409: Cannot delete pipeline: one or more panels are bound to its Output"
@@ -65,7 +77,7 @@ def test_cleanup_news_resources_skips_source_that_fails_to_delete():
         "pipelines": [],
     }
     stub = _StubCalls(
-        responses={"get_workspace_context": ctx},
+        responses=_list_responses(ctx),
         failures={("delete_data_source", "src-1"): "409: still referenced"},
     )
     client = _client(stub)
@@ -82,7 +94,7 @@ def test_cleanup_news_resources_all_succeed():
         "dataSources": [{"id": "src-1", "name": "news-overview-src-foo"}],
         "pipelines": [{"id": "pipe-1", "name": "news-overview-pipe-foo", "outputs": []}],
     }
-    stub = _StubCalls(responses={"get_workspace_context": ctx})
+    stub = _StubCalls(responses=_list_responses(ctx))
     client = _client(stub)
 
     result = asyncio.run(client.cleanup_news_resources())
@@ -232,3 +244,164 @@ def test_build_bound_panel_sends_roots_array_and_chains_multi_step_transforms():
          "config": {"sortBy": [{"field": "month", "direction": "asc"}]}},
     ]
     assert create_call["outputs"][0]["nodeStepClientId"] == "step1"
+
+
+# ── rate-limit recall + layout compare-and-set (2026-10-15 run failures) ────
+
+class _Content:
+    def __init__(self, text):
+        self.type = "text"
+        self.text = text
+
+
+class _Result:
+    def __init__(self, text, is_error=False):
+        self.content = [_Content(text)]
+        self.isError = is_error
+
+
+class _FakeSession:
+    """Stands in for the MCP ClientSession: replays canned results in order."""
+
+    def __init__(self, results):
+        self.results = list(results)
+        self.calls = []
+
+    async def call_tool(self, tool, args):
+        self.calls.append((tool, args))
+        return self.results.pop(0)
+
+
+_RATE_LIMITED = (
+    "HelioRateLimitError (status 429) for https://x/api/panels: 429 Too Many Requests: "
+    "rate limited by the Helio backend; retry after 35s (429 : Rate limit exceeded)"
+)
+
+
+def _sleepless(monkeypatch):
+    slept = []
+
+    async def fake_sleep(s):
+        slept.append(s)
+
+    monkeypatch.setattr("news.helio_client.asyncio.sleep", fake_sleep)
+    return slept
+
+
+def test_call_waits_out_a_rate_limit_result_and_recalls(monkeypatch):
+    slept = _sleepless(monkeypatch)
+    session = _FakeSession([_Result(_RATE_LIMITED, True), _Result('{"id": "p1"}')])
+
+    out = asyncio.run(HelioClient(session).call("create_content_panel", {"x": 1}))
+
+    assert out == {"id": "p1"}
+    assert slept == [36]  # Retry-After + 1
+    assert len(session.calls) == 2
+
+
+def test_call_gives_up_after_the_recall_cap(monkeypatch):
+    slept = _sleepless(monkeypatch)
+    session = _FakeSession([_Result(_RATE_LIMITED, True)] * 4)
+
+    try:
+        asyncio.run(HelioClient(session).call("create_content_panel"))
+        raise AssertionError("expected RuntimeError")
+    except RuntimeError as e:
+        assert "HelioRateLimitError" in str(e)
+    assert len(session.calls) == 4 and slept == [36, 36, 36]
+
+
+def test_call_does_not_recall_other_errors_or_multi_write_tools(monkeypatch):
+    slept = _sleepless(monkeypatch)
+    for tool, text in [("create_pipeline", "HelioApiError (status 400) bad"),
+                       ("add_outputs_from_shape", _RATE_LIMITED)]:
+        session = _FakeSession([_Result(text, True)])
+        try:
+            asyncio.run(HelioClient(session).call(tool))
+            raise AssertionError("expected RuntimeError")
+        except RuntimeError:
+            pass
+        assert len(session.calls) == 1
+    assert slept == []
+
+
+def test_set_layout_sends_the_current_layout_version():
+    stub = _StubCalls(responses={"list_dashboards": {"items": [
+        {"id": "other", "layoutVersion": 3},
+        {"id": "dash-1", "layoutVersion": 17},
+    ]}})
+    client = _client(stub)
+
+    async def names():
+        return {"update_dashboard_layout"}
+
+    client.tool_names = names
+    items = [{"panelId": "p", "x": 0, "y": 0, "w": 12, "h": 4}]
+
+    asyncio.run(client.set_layout("dash-1", items))
+
+    tool, args = stub.calls[-1]
+    assert tool == "update_dashboard_layout"
+    assert args == {"dashboardId": "dash-1", "items": items, "expectedLayoutVersion": 17}
+
+
+_LAYOUT_CONFLICT = (
+    'helio MCP tool update_dashboard_layout failed: {"error": "layout_conflict", '
+    '"currentLayoutVersion": 18, "dashboard": {"id": "dash-1"}}'
+)
+
+
+def _layout_client(failures_before_success):
+    """A client whose update_dashboard_layout raises the given errors in order,
+    then succeeds; list_dashboards reports version 17 for dash-1."""
+    calls = []
+    errors = list(failures_before_success)
+
+    async def call(tool, args=None):
+        calls.append((tool, args or {}))
+        if tool == "list_dashboards":
+            return {"items": [{"id": "dash-1", "layoutVersion": 17}]}
+        if errors:
+            raise RuntimeError(errors.pop(0))
+        return {}
+
+    async def names():
+        return {"update_dashboard_layout"}
+
+    client = HelioClient.__new__(HelioClient)
+    client.call = call
+    client.tool_names = names
+    return client, calls
+
+
+def test_set_layout_resends_once_at_the_conflict_version():
+    client, calls = _layout_client([_LAYOUT_CONFLICT])
+    items = [{"panelId": "p", "x": 0, "y": 0, "w": 12, "h": 4}]
+
+    asyncio.run(client.set_layout("dash-1", items))
+
+    writes = [a for t, a in calls if t == "update_dashboard_layout"]
+    assert [w["expectedLayoutVersion"] for w in writes] == [17, 18]
+
+
+def test_set_layout_raises_on_a_second_conflict_or_other_errors():
+    for errors in ([_LAYOUT_CONFLICT, _LAYOUT_CONFLICT],
+                   ["helio MCP tool update_dashboard_layout failed: HelioApiError (status 400) bad"]):
+        client, calls = _layout_client(errors)
+        try:
+            asyncio.run(client.set_layout("dash-1", [{"panelId": "p"}]))
+            raise AssertionError("expected RuntimeError")
+        except RuntimeError as e:
+            assert "expected RuntimeError" not in str(e)
+        assert len([t for t, _ in calls if t == "update_dashboard_layout"]) == len(errors)
+
+
+def test_create_pipeline_is_not_recalled_after_a_rate_limit(monkeypatch):
+    slept = _sleepless(monkeypatch)
+    session = _FakeSession([_Result(_RATE_LIMITED, True)])
+    try:
+        asyncio.run(HelioClient(session).call("create_pipeline", {"name": "news-x"}))
+        raise AssertionError("expected RuntimeError")
+    except RuntimeError as e:
+        assert "HelioRateLimitError" in str(e)
+    assert len(session.calls) == 1 and slept == []

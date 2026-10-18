@@ -11,8 +11,11 @@ lives in code or in config/outlets.yaml.
 
 from __future__ import annotations
 
+import asyncio
 import json
+import math
 import os
+import re
 import sys
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -35,6 +38,32 @@ CHART_APPEARANCE = {
     "axisLabels": {"x": {"show": True}, "y": {"show": True}},
     "chartType": "line",
 }
+
+
+# Caller-side retry of a rate-limited tool call (see HelioClient.call). Same bounds
+# as helio-mcp's own scripts/rateLimitRetry.ts.
+_MAX_RATE_LIMIT_RECALLS = 3
+_MAX_RATE_LIMIT_SLEEP_S = 180
+_RETRY_AFTER = re.compile(r"retry after (\d+(?:\.\d+)?)s")
+# Tools where a 429 can surface AFTER a write already landed, so re-sending the
+# whole call could duplicate it: add_outputs_from_shape issues several writes, and
+# create_pipeline POSTs the pipeline and THEN reads its Outputs back (helio-mcp
+# pipelinesHandlers.ts), so a 429 on that read means the pipeline already exists.
+# A 429 on a call's only write is refused before the route runs, so re-sending is
+# safe. run_pipeline also reads after its write, but a re-send only re-runs the
+# pipeline, which is tolerable, so it stays recallable.
+_NOT_SAFE_TO_RECALL = {"add_outputs_from_shape", "create_pipeline"}
+# helio-mcp's update_dashboard_layout conflict result (layoutConflict.ts).
+_LAYOUT_CONFLICT_VERSION = re.compile(r'"currentLayoutVersion":\s*(\d+)')
+
+
+def _rate_limit_wait_seconds(text: str) -> int | None:
+    """Seconds to wait (Retry-After + 1) if `text` is a helio-mcp rate-limit
+    error result carrying a retry-after, else None."""
+    if "HelioRateLimitError" not in text:
+        return None
+    m = _RETRY_AFTER.search(text)
+    return None if m is None else math.ceil(float(m.group(1))) + 1
 
 
 def _load_pat_env() -> dict[str, str]:
@@ -101,9 +130,30 @@ class HelioClient:
                 yield cls(session)
 
     async def call(self, tool: str, args: dict | None = None) -> dict | list | str:
-        """Call a tool and parse its JSON text result. Raises on tool error."""
-        res = await self._s.call_tool(tool, args or {})
-        text = "".join(c.text for c in res.content if getattr(c, "type", "") == "text")
+        """Call a tool and parse its JSON text result. Raises on tool error.
+
+        A rate-limited call is re-sent after the backend's Retry-After. helio-mcp
+        (HEL-1349/1381) waits out a 429 itself only while the total wait fits a 30s
+        budget per tool call; past that it returns a `HelioRateLimitError` result
+        whose text carries `retry after <N>s` (a documented contract, see
+        helio-mcp/scripts/rateLimitRetry.ts). The fixed 60s window means N is often
+        35-60s, so without this the run dies on the first busy window."""
+        slept = 0
+        recalls = 0
+        while True:
+            res = await self._s.call_tool(tool, args or {})
+            text = "".join(c.text for c in res.content if getattr(c, "type", "") == "text")
+            if not res.isError or recalls >= _MAX_RATE_LIMIT_RECALLS:
+                break
+            wait = (_rate_limit_wait_seconds(text)
+                    if tool not in _NOT_SAFE_TO_RECALL else None)
+            if wait is None or slept + wait > _MAX_RATE_LIMIT_SLEEP_S:
+                break
+            print(f"· helio rate limited on {tool}; waiting {wait}s and retrying",
+                  file=sys.stderr)
+            slept += wait
+            recalls += 1
+            await asyncio.sleep(wait)
         if res.isError:
             raise RuntimeError(f"helio MCP tool {tool} failed: {text}")
         try:
@@ -182,14 +232,11 @@ class HelioClient:
                                 background: str = "") -> None:
         """Set a panel's chart type and/or background tint in ONE appearance PATCH.
 
-        The single-item appearance PATCH REPLACES the whole PanelAppearance —
-        every field the payload omits is reset to its default. Verified against
-        the backend: `PanelServiceHelpers.normalizeAppearancePayload` builds a
-        fresh `PanelAppearance`, so an omitted `chart` becomes None (dropping a
-        chartType) and an omitted `background` becomes the default. chartType and
-        the sentiment tint therefore MUST travel together, or the second call
-        would wipe the first. `chart` itself must be a COMPLETE ChartAppearance
-        (see CHART_APPEARANCE) — a bare {"chartType": …} 400s."""
+        The single-item appearance PATCH is a partial merge (HEL-362,
+        `PanelAppearance.applyPatchJson`): omitted fields keep their stored
+        values, and a partial `chart` object is accepted. Sending the full
+        CHART_APPEARANCE with the tint in one call is still correct, and keeps
+        each panel's appearance to a single write."""
         appearance: dict = {}
         if chart_type:
             appearance["chart"] = {**CHART_APPEARANCE, "chartType": chart_type}
@@ -329,11 +376,38 @@ class HelioClient:
     # ── dashboard lifecycle ───────────────────────────────────────────────────
     async def set_layout(self, dashboard_id: str, items: list[dict]) -> None:
         """Position panels on the grid via update_dashboard_layout (no-op if the
-        MCP server predates that tool)."""
+        MCP server predates that tool).
+
+        HEL-1457/HEL-1524: layout writes are compare-and-set, and the tool REQUIRES
+        `expectedLayoutVersion`. Every panel create bumps the version, so it is read
+        fresh here, right before the write, after this board's panels exist.
+
+        A concurrent save (e.g. an open browser tab) makes the write a
+        `layout_conflict`; helio-mcp never retries it but returns the current
+        version. Our layout fully replaces the breakpoint, so it is re-sent once
+        at that version; a second conflict is raised."""
         if "update_dashboard_layout" not in await self.tool_names():
             return
-        await self.call("update_dashboard_layout",
-                        {"dashboardId": dashboard_id, "items": items})
+        version = await self._layout_version(dashboard_id)
+        for attempt in (1, 2):
+            try:
+                await self.call("update_dashboard_layout",
+                                {"dashboardId": dashboard_id, "items": items,
+                                 "expectedLayoutVersion": version})
+                return
+            except RuntimeError as e:
+                m = _LAYOUT_CONFLICT_VERSION.search(str(e))
+                if attempt == 2 or '"layout_conflict"' not in str(e) or m is None:
+                    raise
+                version = int(m.group(1))
+
+    async def _layout_version(self, dashboard_id: str) -> int:
+        page = await self.call("list_dashboards")
+        items = page.get("items", []) if isinstance(page, dict) else []
+        for d in items:
+            if d.get("id") == dashboard_id:
+                return int(d.get("layoutVersion", 0))
+        raise RuntimeError(f"dashboard {dashboard_id} not in list_dashboards")
 
     async def ensure_dashboard(self, name: str) -> str:
         page = await self.call("list_dashboards")
@@ -374,14 +448,20 @@ class HelioClient:
         since the board-building work this run already did is real and worth
         keeping."""
         deleted = {"sources": 0, "pipelines": 0}
-        ctx = await self.workspace_context()
-        for p in ctx.get("pipelines", []):
+        # Flat list tools, not get_workspace_context: that one fans out ~4
+        # requests per pipeline (250+ on this workspace), which alone exhausts
+        # helio's 120 req/60s window. And when its first lists are 429'd it can
+        # crash the whole helio-mcp process (an un-awaited outputs fetch rejects
+        # unhandled), killing the session for the rest of the run.
+        pipelines = await self.call("list_pipelines")
+        pipelines = pipelines if isinstance(pipelines, list) else []
+        news_output_pipelines = {
+            o.get("pipelineId") for o in await self._list_all("list_outputs")
+            if (o.get("name") or "").startswith(type_prefix)
+        }
+        for p in pipelines:
             name = p.get("name", "")
-            outputs = p.get("outputs", []) or []
-            matches_output = any(
-                (o.get("name") or "").startswith(type_prefix) for o in outputs
-            )
-            if name.startswith("news-") or matches_output:
+            if name.startswith("news-") or p.get("id") in news_output_pipelines:
                 try:
                     await self.call("delete_pipeline", {"pipelineId": p["id"]})
                     deleted["pipelines"] += 1
@@ -391,8 +471,7 @@ class HelioClient:
         # Re-read: deleting a pipeline does not delete its source. Sweep any
         # `news-*…-src-*` source separately (covers sources whose pipeline
         # already failed to create, or was deleted in a prior partial run).
-        ctx = await self.workspace_context()
-        for s in ctx.get("dataSources", []):
+        for s in await self._list_all("list_data_sources"):
             name = s.get("name", "")
             if name.startswith("news-") and "-src-" in name:
                 try:
@@ -402,6 +481,17 @@ class HelioClient:
                     print(f"· cleanup: skipped source {s['id']} ({name}): {e}",
                           file=sys.stderr)
         return deleted
+
+    async def _list_all(self, tool: str) -> list[dict]:
+        """Every entry of a paged list tool ({items, total, limit, offset})."""
+        out: list[dict] = []
+        while True:
+            page = await self.call(tool, {"limit": 200, "offset": len(out)})
+            batch = page.get("items", []) if isinstance(page, dict) else []
+            out += batch
+            total = page.get("total") if isinstance(page, dict) else None
+            if not batch or total is None or len(out) >= total:
+                return out
 
 
 def _chain(steps: list[dict]) -> list[dict]:
