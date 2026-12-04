@@ -140,6 +140,29 @@ The helio MCP server must include the **delete tools** (`delete_data_source`,
 create-fresh / delete-old cleanup depends on them. Build it with
 `cd ../helio/helio-mcp && npm run build`.
 
+### Backend memory alerts (optional)
+
+A project item with a `memory:` block (Helio has one) gets a **Backend Memory
+Alerts** row under its "What Shipped" header: a list of recent spikes of the
+Cloud Run service's p99 memory utilization over the threshold (when, peak,
+how long, newest first), plus a daily-peak line chart. The data comes straight
+from the Cloud Monitoring API, the same metric the alert policy watches.
+
+It needs read access to Cloud Monitoring (`roles/monitoring.viewer` on the GCP
+project) from the account the service runs as (`matt`). Either works:
+
+```bash
+# reuse the gcloud CLI login (nothing else to install)
+gcloud auth login
+# …or a service-account key, referenced from .env:
+#   GOOGLE_APPLICATION_CREDENTIALS=/home/matt/.config/helio-news/monitoring-sa.json
+# (then `./.venv/bin/pip install google-auth`)
+```
+
+If gcloud isn't on systemd's PATH, add `GCLOUD_PATH=/full/path/to/gcloud` to
+`.env`. Without credentials the row is a one-line note and the rest of the
+board builds as usual.
+
 ## Run
 
 ```bash

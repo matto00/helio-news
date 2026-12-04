@@ -11,8 +11,8 @@ from datetime import datetime, timezone
 
 from ..agents import Ollama
 from ..helio_client import HelioClient
-from ..providers import linear
-from . import gitlog, metrics, narrative
+from ..providers import gcp_monitoring, linear
+from . import gitlog, memory, metrics, narrative
 
 
 def _slug(name: str) -> str:
@@ -125,16 +125,92 @@ async def _build_one_project(config: dict, helio: HelioClient, item: dict, dashb
         dashboard_id, "What Shipped",
         summary or "_Quiet period — nothing shipped._")
 
-    # Fixed layout — project-pulse always builds exactly these 5 panels in a
-    # known, fixed role (unlike the news pipeline's variable per-story panel
-    # set), so a static 12-column grid needs no model sizing pass. Narrative
-    # spans the top as a header row; velocity takes the left column below it;
-    # the two metrics sit side by side in the top-right; oldest-open spans
-    # beneath them at the same combined width. Verified no overlaps by hand.
-    await helio.set_layout(dashboard_id, [
-        {"panelId": narrative_panel_id, "x": 0, "y": 0, "w": 12, "h": 5},
-        {"panelId": velocity_panel_id, "x": 0, "y": 5, "w": 6, "h": 9},
-        {"panelId": cycle_time_panel_id, "x": 6, "y": 5, "w": 3, "h": 4},
-        {"panelId": open_bugs_panel_id, "x": 9, "y": 5, "w": 3, "h": 4},
-        {"panelId": oldest_panel_id, "x": 6, "y": 9, "w": 6, "h": 6},
-    ])
+    # Optional backend memory-alerts row (only for items with a `memory:`
+    # block). Built after the five core panels and isolated in its own
+    # try/except inside _build_memory_section, so a Cloud Monitoring problem
+    # can never cost the board its Linear panels.
+    memory_panels = await _build_memory_section(helio, item, dashboard_id, prefix)
+    mem_h = 7 if memory_panels else 0
+
+    # Fixed layout — project-pulse always builds the same panels in a known,
+    # fixed role (unlike the news pipeline's variable per-story panel set), so
+    # a static 12-column grid needs no model sizing pass. Narrative spans the
+    # top as a header row; memory alerts (when configured) sit right under it,
+    # since a spike is the one thing on this board that can need action;
+    # velocity takes the left column below; the two metrics sit side by side
+    # top-right; oldest-open spans beneath them at the same combined width.
+    # Verified no overlaps by hand.
+    top = 5 + mem_h
+    items = [{"panelId": narrative_panel_id, "x": 0, "y": 0, "w": 12, "h": 5}]
+    if len(memory_panels) == 2:
+        items += [{"panelId": memory_panels[0], "x": 0, "y": 5, "w": 6, "h": mem_h},
+                  {"panelId": memory_panels[1], "x": 6, "y": 5, "w": 6, "h": mem_h}]
+    elif memory_panels:
+        items.append({"panelId": memory_panels[0], "x": 0, "y": 5, "w": 12, "h": mem_h})
+    items += [
+        {"panelId": velocity_panel_id, "x": 0, "y": top, "w": 6, "h": 9},
+        {"panelId": cycle_time_panel_id, "x": 6, "y": top, "w": 3, "h": 4},
+        {"panelId": open_bugs_panel_id, "x": 9, "y": top, "w": 3, "h": 4},
+        {"panelId": oldest_panel_id, "x": 6, "y": top + 4, "w": 6, "h": 6},
+    ]
+    await helio.set_layout(dashboard_id, items)
+
+
+async def _build_memory_section(helio: HelioClient, item: dict, dashboard_id: str,
+                                prefix: str) -> list[str]:
+    """Backend memory alerts: a markdown list of recent spikes over the alert
+    threshold (when, how high, how long) plus a daily-peak chart. Returns the
+    panel ids it created ([] when the item has no `memory:` block). Never
+    raises: a failure becomes a one-line markdown panel saying so, because a
+    silently missing section would read as "no spikes"."""
+    mcfg = item.get("memory")
+    if not mcfg:
+        return []
+    title = "Backend Memory Alerts"
+    gcp_project = mcfg["gcp_project"]
+    service = mcfg["service"]
+    threshold = float(mcfg.get("threshold", 0.9))
+    lookback_days = int(mcfg.get("lookback_days", 14))
+    alignment = int(mcfg.get("alignment_seconds", 300))
+    console_url = f"https://console.cloud.google.com/monitoring/alerting?project={gcp_project}"
+    try:
+        points = gcp_monitoring.fetch_memory_utilization(
+            gcp_project, service, lookback_days, alignment)
+    except Exception as e:
+        print(f"· memory alerts for '{item.get('name')}' failed: {type(e).__name__}: {e}",
+              file=sys.stderr)
+        return [await helio.add_text_panel(
+            dashboard_id, title,
+            f"_Couldn't read backend memory from Cloud Monitoring this morning "
+            f"({type(e).__name__}). Check the news.service log._")]
+    if points is None:
+        return [await helio.add_text_panel(
+            dashboard_id, title,
+            "_Memory alerts need Google Cloud access on the machine that runs "
+            "helio-news. See \"Backend memory alerts\" in the README._")]
+
+    spikes = memory.find_spikes(points, threshold, alignment,
+                                int(mcfg.get("merge_gap_minutes", 10)),
+                                int(mcfg.get("min_minutes", 0)))
+    list_panel = await helio.add_text_panel(dashboard_id, title, memory.spikes_markdown(
+        spikes, threshold=threshold, lookback_days=lookback_days, console_url=console_url,
+        tz_name=mcfg.get("timezone", "America/Los_Angeles"),
+        max_items=int(mcfg.get("max_items", 8))))
+    if not points:
+        return [list_panel]
+    try:
+        src = await helio.create_csv_source(f"{prefix}-src-memory", memory.memory_csv(points))
+        peak_type = await helio.build_shape_pipeline(
+            src, prefix, "memorypeak", "time-series",
+            {"timeField": "sampledAt", "granularity": "day",
+             "measures": [{"fn": "max", "field": "memoryPct", "alias": "peakMemoryPct"}]},
+            output_kind="chart")
+        chart_panel = await helio.bind_new_panel(
+            dashboard_id, "Backend Memory, Daily Peak (%)", "chart", peak_type,
+            {"xAxis": "sampledAt", "yAxis": "peakMemoryPct"}, chart_type="line")
+    except Exception as e:
+        # The list already says what matters; lose only the chart.
+        print(f"· memory chart for '{item.get('name')}' skipped: {type(e).__name__}: {e}",
+              file=sys.stderr)
+        return [list_panel]
+    return [list_panel, chart_panel]
