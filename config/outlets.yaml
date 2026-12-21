@@ -107,6 +107,20 @@ projects:
     - name: "Helio"
       linear_team: "Helio Platform"
       repo_path: "/home/matt/Development/helio"
+      # Optional backend memory-alerts row (news/projects/memory.py): spikes of
+      # the Cloud Run service's p99 memory utilization over `threshold`, read
+      # from Cloud Monitoring — the same signal as the "container memory > 90%
+      # sustained" alert policy. Needs Google Cloud credentials on this
+      # machine (see README → Backend memory alerts); without them the board
+      # shows a one-line note instead and everything else still builds.
+      memory:
+        gcp_project: "helio-493120"
+        service: "helio-backend"
+        threshold: 0.9            # matches the alert policy
+        lookback_days: 14
+        alignment_seconds: 300    # one point per 5 min; durations are to the nearest 5 min
+        merge_gap_minutes: 10     # dips shorter than this don't split a spike
+        timezone: "America/Los_Angeles"
     - name: "Concertino"
       linear_team: "Concertino"
       repo_path: "/home/matt/Development/concertino"

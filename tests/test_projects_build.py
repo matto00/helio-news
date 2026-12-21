@@ -218,3 +218,86 @@ def test_narrative_failure_falls_back_to_quiet_text_not_a_skipped_board():
     # and the board still got a full 5-panel layout, not abandoned mid-build
     assert len(helio.layouts_set) == 1
     assert len(helio.layouts_set[0][1]) == 5
+
+
+# ── backend memory alerts row ────────────────────────────────────────────────
+
+from datetime import datetime, timedelta, timezone
+
+
+def _memory_config():
+    config = _config()
+    config["projects"]["items"] = [dict(config["projects"]["items"][0], memory={
+        "gcp_project": "helio-493120", "service": "helio-backend", "threshold": 0.9,
+        "lookback_days": 14, "alignment_seconds": 300})]
+    return config
+
+
+def _run_with_memory(points=None, error=None):
+    helio = _FakeHelio()
+    fetch = patch("news.projects.build.gcp_monitoring.fetch_memory_utilization",
+                  side_effect=error, return_value=points)
+    with patch("news.projects.build.linear.fetch_completed", return_value=_COMPLETED), \
+         patch("news.projects.build.linear.fetch_open", return_value=_OPEN), \
+         patch("news.projects.build.gitlog.fetch_recent_subjects", return_value=[]), \
+         patch("news.projects.build.narrative.project_summary_pass", return_value="x"), \
+         fetch:
+        asyncio.run(build.build_project_boards(_memory_config(), helio, {"Helio": "dash-helio"}))
+    return helio
+
+
+def _no_overlaps(items):
+    cells = set()
+    for it in items:
+        assert it["x"] + it["w"] <= 12
+        for x in range(it["x"], it["x"] + it["w"]):
+            for y in range(it["y"], it["y"] + it["h"]):
+                assert (x, y) not in cells, f"overlap at {(x, y)}"
+                cells.add((x, y))
+
+
+def test_memory_row_list_and_chart_placed_under_narrative():
+    t0 = datetime(2026, 12, 3, 20, 0, tzinfo=timezone.utc)
+    points = [(t0 + timedelta(minutes=5 * i), v) for i, v in enumerate([0.8, 0.93, 0.95, 0.8])]
+    helio = _run_with_memory(points=points)
+
+    memory_text = [t for t in helio.text_panels_added if t[1] == "Backend Memory Alerts"]
+    assert len(memory_text) == 1
+    assert "**1 spike over 90%**" in memory_text[0][2]
+    assert "news-proj-helio-src-memory" in [n for n, _ in helio.csv_sources_created]
+    chart = [b for b in helio.panels_bound if b[1] == "Backend Memory, Daily Peak (%)"]
+    assert len(chart) == 1 and chart[0][5] == "line"
+    _, items = helio.layouts_set[0]
+    assert len(items) == 7
+    _no_overlaps(items)
+    by_id = {it["panelId"]: it for it in items}
+    assert by_id[memory_text[0][3]]["y"] == 5
+
+
+def test_memory_row_without_credentials_is_a_note_not_a_failure():
+    helio = _run_with_memory(points=None)
+    note = [t for t in helio.text_panels_added if t[1] == "Backend Memory Alerts"]
+    assert len(note) == 1 and "Google Cloud access" in note[0][2]
+    _, items = helio.layouts_set[0]
+    assert len(items) == 6
+    _no_overlaps(items)
+
+
+def test_memory_fetch_error_keeps_rest_of_board():
+    helio = _run_with_memory(error=RuntimeError("403"))
+    note = [t for t in helio.text_panels_added if t[1] == "Backend Memory Alerts"]
+    assert "Couldn't read backend memory" in note[0][2]
+    assert len(helio.panels_bound) == 4  # the Linear panels still built
+    _no_overlaps(helio.layouts_set[0][1])
+
+
+def test_no_memory_block_means_no_memory_row():
+    helio = _FakeHelio()
+    with patch("news.projects.build.linear.fetch_completed", return_value=_COMPLETED), \
+         patch("news.projects.build.linear.fetch_open", return_value=_OPEN), \
+         patch("news.projects.build.gitlog.fetch_recent_subjects", return_value=[]), \
+         patch("news.projects.build.narrative.project_summary_pass", return_value="x"), \
+         patch("news.projects.build.gcp_monitoring.fetch_memory_utilization") as fetch:
+        asyncio.run(build.build_project_boards(_config(), helio, {"Helio": "dash-helio"}))
+    fetch.assert_not_called()
+    _no_overlaps(helio.layouts_set[0][1])
