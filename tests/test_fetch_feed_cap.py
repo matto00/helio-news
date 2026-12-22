@@ -2,6 +2,7 @@
 lets feedparser treat the body as a filename. Runs against a real local HTTP
 server, because the bugs these guard against live in how the socket is read."""
 import gzip
+import socket
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -174,3 +175,40 @@ def test_redirect_off_http_is_dead(server):
 def test_malformed_redirect_is_dead_not_a_crash(server):
     parsed = fetch._parse_feed(server + "/bad-location")
     assert isinstance(parsed.bozo_exception, fetch.FeedRejected)
+
+
+@pytest.fixture
+def tls_dripper():
+    """A raw TCP server that answers a TLS ClientHello with a record header
+    promising 16 KB, then drips it one byte every 0.2s."""
+    srv = socket.socket()
+    srv.bind(("127.0.0.1", 0))
+    srv.listen()
+
+    def drip(conn):
+        try:
+            conn.recv(4096)
+            conn.send(b"\x16\x03\x03\x40\x00")
+            while True:
+                conn.send(b"\x00")
+                time.sleep(0.2)
+        except OSError:
+            pass
+
+    def serve():
+        while True:
+            try:
+                conn, _ = srv.accept()
+            except OSError:
+                return
+            threading.Thread(target=drip, args=(conn,), daemon=True).start()
+
+    threading.Thread(target=serve, daemon=True).start()
+    yield f"https://127.0.0.1:{srv.getsockname()[1]}/"
+    srv.close()
+
+
+def test_dripping_tls_handshake_hits_the_deadline(tls_dripper):
+    parsed, elapsed = _timed(tls_dripper)
+    assert isinstance(parsed.bozo_exception, fetch.FeedTooLarge)
+    assert elapsed < 1.8
