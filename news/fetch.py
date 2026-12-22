@@ -30,22 +30,47 @@ from . import cache as _cache
 # (2026-09-22: a CloudFront host that accepted the TLS connection and never
 # answered) hung the whole daily run indefinitely. Fetch with a bounded timeout
 # ourselves and hand feedparser the bytes; a dead feed just yields no entries.
-FEED_TIMEOUT = (10, 30)  # connect, read seconds
+FEED_TIMEOUT = (10, 30)  # connect, read seconds — read is the gap between chunks
+# The read timeout alone doesn't bound a feed that never stops sending (or drips
+# a byte every 20s), so also cap the whole download in size and wall time.
+FEED_MAX_BYTES = 5 * 1024 * 1024
+FEED_DEADLINE = 60  # seconds for the whole body
+
+
+class FeedTooLarge(requests.RequestException):
+    """A feed exceeded FEED_MAX_BYTES or FEED_DEADLINE; treated as a dead feed."""
+
+
+def _read_capped(resp) -> bytes:
+    deadline = time.monotonic() + FEED_DEADLINE
+    buf = bytearray()
+    for chunk in resp.iter_content(chunk_size=64 * 1024):
+        buf += chunk
+        if len(buf) > FEED_MAX_BYTES:
+            raise FeedTooLarge(f"body over {FEED_MAX_BYTES} bytes")
+        if time.monotonic() > deadline:
+            raise FeedTooLarge(f"body took over {FEED_DEADLINE}s")
+    return bytes(buf)
+
+
+def _dead_feed(url: str, exc: Exception):
+    print(f"! feed {url}: {exc}", file=sys.stderr)
+    parsed = feedparser.parse(io.BytesIO(b""))
+    parsed["bozo"], parsed["bozo_exception"] = 1, exc
+    return parsed
 
 
 def _parse_feed(url: str):
     try:
-        resp = requests.get(url, timeout=FEED_TIMEOUT,
-                            headers={"User-Agent": feedparser.USER_AGENT})
-        resp.raise_for_status()
+        with requests.get(url, timeout=FEED_TIMEOUT, stream=True,
+                          headers={"User-Agent": feedparser.USER_AGENT}) as resp:
+            resp.raise_for_status()
+            body = _read_capped(resp)
     except requests.RequestException as exc:
-        print(f"! feed {url}: {exc}", file=sys.stderr)
-        parsed = feedparser.parse(io.BytesIO(b""))
-        parsed["bozo"], parsed["bozo_exception"] = 1, exc
-        return parsed
+        return _dead_feed(url, exc)
     # A stream, never bare bytes: feedparser open()s a bytes argument as a
     # local filename first, so a body like b"/etc/passwd" would read that file.
-    parsed = feedparser.parse(io.BytesIO(resp.content), response_headers=dict(resp.headers))
+    parsed = feedparser.parse(io.BytesIO(body), response_headers=dict(resp.headers))
     parsed["status"] = resp.status_code
     return parsed
 
