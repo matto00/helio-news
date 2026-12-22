@@ -24,6 +24,7 @@ import sys
 import time
 from dataclasses import asdict
 from datetime import date
+from pathlib import Path
 
 from . import cache as _cache
 from . import enrichers
@@ -523,6 +524,21 @@ def _record_run(config: dict, day: date, status: str, started: float,
         print(f"· run health not recorded: {type(e).__name__}: {e}", file=sys.stderr)
 
 
+# One ISO date per line (# comments allowed). A run on a listed day exits at
+# once, so the 07:00 timer can be skipped without root: stopping news.timer
+# instead would replay the missed run the moment it restarts (Persistent=true).
+SKIP_DATES = Path(__file__).resolve().parent.parent / "state" / "skip-dates"
+
+
+def skipped_today(today: date | None = None, path: Path | None = None) -> bool:
+    try:
+        lines = (path or SKIP_DATES).read_text().splitlines()
+    except FileNotFoundError:
+        return False
+    today = today or date.today()
+    return today.isoformat() in {ln.split("#", 1)[0].strip() for ln in lines}
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--plan-only", action="store_true",
@@ -532,7 +548,14 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--fresh", action="store_true",
                     help="ignore today's cached model answers and article "
                          "snapshot; start the day clean")
+    ap.add_argument("--ignore-skip", action="store_true",
+                    help="run even if today is listed in state/skip-dates")
     args = ap.parse_args(argv)
+
+    if skipped_today() and not args.ignore_skip:
+        print(f"· {date.today()} is in {SKIP_DATES}; skipping this run "
+              "(--ignore-skip to run anyway).", file=sys.stderr)
+        return 0
 
     # The cache is same-day scratch: yesterday's answers are about yesterday's
     # news, so they go before anything else runs.
