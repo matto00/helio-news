@@ -18,3 +18,11 @@ def isolated_cache_root(tmp_path, monkeypatch):
     root = tmp_path / "cache"
     monkeypatch.setattr(cache, "CACHE_ROOT", root)
     return root
+
+
+@pytest.fixture(autouse=True)
+def isolated_skip_dates(tmp_path, monkeypatch):
+    """Point run.SKIP_DATES at an empty temp path, so a day listed in the real
+    state/skip-dates can't make run.main() exit early mid-test."""
+    from news import run
+    monkeypatch.setattr(run, "SKIP_DATES", tmp_path / "skip-dates")
