@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import io
 import json
 import os
 import re
@@ -39,10 +40,12 @@ def _parse_feed(url: str):
         resp.raise_for_status()
     except requests.RequestException as exc:
         print(f"! feed {url}: {exc}", file=sys.stderr)
-        parsed = feedparser.parse(b"")
+        parsed = feedparser.parse(io.BytesIO(b""))
         parsed["bozo"], parsed["bozo_exception"] = 1, exc
         return parsed
-    parsed = feedparser.parse(resp.content, response_headers=dict(resp.headers))
+    # A stream, never bare bytes: feedparser open()s a bytes argument as a
+    # local filename first, so a body like b"/etc/passwd" would read that file.
+    parsed = feedparser.parse(io.BytesIO(resp.content), response_headers=dict(resp.headers))
     parsed["status"] = resp.status_code
     return parsed
 

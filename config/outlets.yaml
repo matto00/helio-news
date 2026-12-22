@@ -253,7 +253,7 @@ feeds:
     weight: 1.1
     sources:
       - { name: "CNBC Top",     url: "https://search.cnbc.com/rs/search/combinedcms/view.xml?partnerId=wrss01&id=100003114" }
-      - { name: "MarketWatch",  url: "http://feeds.marketwatch.com/marketwatch/topstories/" }
+      - { name: "MarketWatch",  url: "https://feeds.content.dowjones.io/public/rss/mw_topstories" }
 
 # Entities boosted wherever they appear, regardless of which feed they came from.
 # `tickers` drives the stock enricher; teams drive the (future) sports enricher.
