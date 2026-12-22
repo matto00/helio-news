@@ -43,9 +43,29 @@ class _Handler(BaseHTTPRequestHandler):
             self.wfile.flush()
             time.sleep(0.2)
 
+    def _raw_drip(self, head: bytes, unit: bytes):
+        """Write `head` verbatim, then `unit` every 0.2s, forever."""
+        self.wfile.write(head)
+        while True:
+            self.wfile.flush()
+            time.sleep(0.2)
+            self.wfile.write(unit)
+
     def do_GET(self):
         try:
             p = self.path
+            if p == "/drip-headers":
+                self._raw_drip(b"HTTP/1.1 200 OK\r\nX-Slow: ", b"a")
+            if p == "/drip-gzip-preamble":
+                # gzip header with FNAME set, then a filename that never ends:
+                # the decoder never yields a byte.
+                self._raw_drip(b"HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\n"
+                               b"Content-Length: 10000000\r\n\r\n"
+                               b"\x1f\x8b\x08\x08\x00\x00\x00\x00\x00\x03", b"n")
+            if p == "/drip-until-close":
+                # No length, no chunking: the body ends when the socket closes,
+                # so a watchdog shutdown reads like a normal end.
+                self._raw_drip(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n" + RSS[:40], b"x")
             if p == "/rss":
                 self._send(200, RSS, [("Content-Type", "application/rss+xml")])
             elif p == "/rss-gzip":
@@ -71,6 +91,8 @@ class _Handler(BaseHTTPRequestHandler):
                 time.sleep(30)
             elif p == "/loop":
                 self._send(302, b"", [("Location", "/loop")])
+            elif p == "/bad-location":
+                self._send(302, b"", [("Location", "http://[bad/")])
             elif p == "/to-file":
                 self._send(302, b"", [("Location", "file:///etc/passwd")])
             else:
@@ -121,7 +143,8 @@ def test_oversized_feed_is_dead(server):
     assert parsed.entries == [] and isinstance(parsed.bozo_exception, fetch.FeedTooLarge)
 
 
-@pytest.mark.parametrize("path", ["/drip", "/drip-chunked"])
+@pytest.mark.parametrize("path", ["/drip", "/drip-chunked", "/drip-headers",
+                                  "/drip-gzip-preamble", "/drip-until-close"])
 def test_dripping_feed_hits_the_deadline(server, path):
     parsed, elapsed = _timed(server + path)
     assert isinstance(parsed.bozo_exception, fetch.FeedTooLarge)
@@ -145,4 +168,9 @@ def test_redirect_loop_is_dead(server):
 
 def test_redirect_off_http_is_dead(server):
     parsed = fetch._parse_feed(server + "/to-file")
+    assert isinstance(parsed.bozo_exception, fetch.FeedRejected)
+
+
+def test_malformed_redirect_is_dead_not_a_crash(server):
+    parsed = fetch._parse_feed(server + "/bad-location")
     assert isinstance(parsed.bozo_exception, fetch.FeedRejected)

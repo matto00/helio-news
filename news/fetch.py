@@ -14,7 +14,9 @@ import io
 import json
 import os
 import re
+import socket
 import sys
+import threading
 import time
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
@@ -24,6 +26,7 @@ from urllib.parse import urljoin, urlsplit
 import feedparser
 import requests
 import urllib3
+import urllib3.connection
 import yaml
 
 from . import cache as _cache
@@ -34,9 +37,10 @@ from . import cache as _cache
 # ourselves and hand feedparser the bytes; a dead feed just yields no entries.
 FEED_TIMEOUT = (10, 30)  # connect, read seconds — read is the gap between bytes
 # The read timeout alone doesn't bound a feed that never stops sending (or drips
-# a byte every 20s), so also cap the whole download in size and wall time. The
-# deadline is checked whenever bytes arrive, so the worst case is FEED_DEADLINE
-# plus one read timeout.
+# a byte every 20s, into the body, the headers or a gzip preamble), so also cap
+# the whole fetch in size and wall time. The wall-time cap is a watchdog that
+# shuts the sockets down from outside, so no blocked read inside urllib3 can
+# outlast it; worst case is FEED_DEADLINE plus one connect timeout.
 FEED_MAX_BYTES = 5 * 1024 * 1024
 FEED_DEADLINE = 60  # seconds for every hop of one feed, redirects included
 FEED_MAX_REDIRECTS = 5
@@ -50,14 +54,73 @@ class FeedRejected(requests.RequestException):
     """Too many redirects, or a redirect off http(s); treated as a dead feed."""
 
 
-def _check_deadline(deadline: float) -> None:
-    if time.monotonic() > deadline:
-        raise FeedTooLarge(f"feed took over {FEED_DEADLINE}s")
+class _Watchdog:
+    """At the deadline, shut down every socket the fetch opened, so whatever
+    urllib3 is blocked in (headers, body, decoding) returns at once."""
+
+    def __init__(self, seconds: float):
+        self.fired = False
+        self._socks: list[socket.socket] = []
+        self._lock = threading.Lock()
+        self._timer = threading.Timer(seconds, self._fire)
+        self._timer.daemon = True
+
+    def add(self, sock: socket.socket) -> None:
+        with self._lock:
+            self._socks.append(sock)
+            if self.fired:
+                _shutdown(sock)
+
+    def _fire(self) -> None:
+        with self._lock:
+            self.fired = True
+            for sock in self._socks:
+                _shutdown(sock)
+
+    def __enter__(self) -> "_Watchdog":
+        _WATCH.dog = self
+        self._timer.start()
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self._timer.cancel()
+        _WATCH.dog = None
 
 
-def _read_capped(resp, deadline: float) -> bytes:
-    """read1 returns as soon as any bytes arrive, unlike a sized read, which
-    blocks until the whole chunk fills, so a drip can't stall past the checks."""
+def _shutdown(sock: socket.socket) -> None:
+    try:
+        sock.shutdown(socket.SHUT_RDWR)
+    except OSError:
+        pass
+
+
+_WATCH = threading.local()  # the fetching thread's current _Watchdog
+
+
+def _watched(conn_cls):
+    """A urllib3 connection class that hands its raw socket (before any TLS
+    wrap) to the current thread's watchdog."""
+    class Watched(conn_cls):
+        def _new_conn(self):
+            sock = super()._new_conn()
+            dog = getattr(_WATCH, "dog", None)
+            if dog is not None:
+                dog.add(sock)
+            return sock
+    return Watched
+
+
+class _WatchedHTTPPool(urllib3.HTTPConnectionPool):
+    ConnectionCls = _watched(urllib3.connection.HTTPConnection)
+
+
+class _WatchedHTTPSPool(urllib3.HTTPSConnectionPool):
+    ConnectionCls = _watched(urllib3.connection.HTTPSConnection)
+
+
+def _read_capped(resp) -> bytes:
+    """read1 returns as soon as decoded bytes arrive, so the size cap is
+    checked as the body grows rather than after a full 64 KB fill."""
     buf = bytearray()
     while True:
         chunk = resp.read1(64 * 1024)
@@ -66,7 +129,6 @@ def _read_capped(resp, deadline: float) -> bytes:
         buf += chunk
         if len(buf) > FEED_MAX_BYTES:
             raise FeedTooLarge(f"body over {FEED_MAX_BYTES} bytes")
-        _check_deadline(deadline)
 
 
 _REDIRECTS = (301, 302, 303, 307, 308)
@@ -75,31 +137,46 @@ _REDIRECTS = (301, 302, 303, 307, 308)
 def _get_capped(url: str) -> tuple[int, dict, bytes]:
     """GET a feed with urllib3, following redirects by hand. requests reads a
     redirect's whole body, uncapped, even with allow_redirects=False; here each
-    3xx is closed unread. One deadline covers every hop.
+    3xx is closed unread. One watchdog deadline covers every hop.
     Returns (status, headers, body)."""
-    deadline = time.monotonic() + FEED_DEADLINE
     timeout = urllib3.Timeout(connect=FEED_TIMEOUT[0], read=FEED_TIMEOUT[1])
-    try:
-        with urllib3.PoolManager(headers={"User-Agent": feedparser.USER_AGENT}) as pool:
-            for _ in range(FEED_MAX_REDIRECTS + 1):
-                if urlsplit(url).scheme not in ("http", "https"):
-                    raise FeedRejected(f"not an http(s) URL: {url}")
-                resp = pool.request("GET", url, preload_content=False, redirect=False,
-                                    retries=False, timeout=timeout)
-                try:
-                    if resp.status in _REDIRECTS and resp.headers.get("location"):
-                        url = urljoin(url, resp.headers["location"])
-                        _check_deadline(deadline)
-                        continue
-                    if resp.status >= 400:
-                        raise requests.HTTPError(f"HTTP {resp.status} for {url}")
-                    return resp.status, dict(resp.headers), _read_capped(resp, deadline)
-                finally:
-                    resp.close()  # drops the connection without reading the rest
-    except requests.RequestException:
-        raise  # ours, and an OSError subclass, so it must come first
-    except (urllib3.exceptions.HTTPError, OSError) as exc:
-        raise requests.ConnectionError(f"{type(exc).__name__}: {exc}") from exc
+    with _Watchdog(FEED_DEADLINE) as dog:
+        try:
+            result = _follow(url, timeout)
+        except requests.RequestException:
+            if dog.fired:
+                raise FeedTooLarge(f"feed took over {FEED_DEADLINE}s") from None
+            raise  # ours, and an OSError subclass, so it must come first
+        except (urllib3.exceptions.HTTPError, OSError) as exc:
+            if dog.fired:
+                raise FeedTooLarge(f"feed took over {FEED_DEADLINE}s") from exc
+            raise requests.ConnectionError(f"{type(exc).__name__}: {exc}") from exc
+        except ValueError as exc:  # a malformed URL or Location header
+            raise FeedRejected(f"bad URL: {exc}") from exc
+        if dog.fired:
+            # A shutdown socket can read as a clean EOF; never pass a truncated
+            # body off as the whole feed.
+            raise FeedTooLarge(f"feed took over {FEED_DEADLINE}s")
+        return result
+
+
+def _follow(url: str, timeout) -> tuple[int, dict, bytes]:
+    with urllib3.PoolManager(headers={"User-Agent": feedparser.USER_AGENT}) as pool:
+        pool.pool_classes_by_scheme = {"http": _WatchedHTTPPool, "https": _WatchedHTTPSPool}
+        for _ in range(FEED_MAX_REDIRECTS + 1):
+            if urlsplit(url).scheme not in ("http", "https"):
+                raise FeedRejected(f"not an http(s) URL: {url}")
+            resp = pool.request("GET", url, preload_content=False, redirect=False,
+                                retries=False, timeout=timeout)
+            try:
+                if resp.status in _REDIRECTS and resp.headers.get("location"):
+                    url = urljoin(url, resp.headers["location"])
+                    continue
+                if resp.status >= 400:
+                    raise requests.HTTPError(f"HTTP {resp.status} for {url}")
+                return resp.status, dict(resp.headers), _read_capped(resp)
+            finally:
+                resp.close()  # drops the connection without reading the rest
     raise FeedRejected(f"over {FEED_MAX_REDIRECTS} redirects")
 
 
