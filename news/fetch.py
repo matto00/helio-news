@@ -19,9 +19,11 @@ import time
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from urllib.parse import urljoin, urlsplit
 
 import feedparser
 import requests
+import urllib3
 import yaml
 
 from . import cache as _cache
@@ -30,27 +32,75 @@ from . import cache as _cache
 # (2026-09-22: a CloudFront host that accepted the TLS connection and never
 # answered) hung the whole daily run indefinitely. Fetch with a bounded timeout
 # ourselves and hand feedparser the bytes; a dead feed just yields no entries.
-FEED_TIMEOUT = (10, 30)  # connect, read seconds — read is the gap between chunks
+FEED_TIMEOUT = (10, 30)  # connect, read seconds — read is the gap between bytes
 # The read timeout alone doesn't bound a feed that never stops sending (or drips
-# a byte every 20s), so also cap the whole download in size and wall time.
+# a byte every 20s), so also cap the whole download in size and wall time. The
+# deadline is checked whenever bytes arrive, so the worst case is FEED_DEADLINE
+# plus one read timeout.
 FEED_MAX_BYTES = 5 * 1024 * 1024
-FEED_DEADLINE = 60  # seconds for the whole body
+FEED_DEADLINE = 60  # seconds for every hop of one feed, redirects included
+FEED_MAX_REDIRECTS = 5
 
 
 class FeedTooLarge(requests.RequestException):
     """A feed exceeded FEED_MAX_BYTES or FEED_DEADLINE; treated as a dead feed."""
 
 
-def _read_capped(resp) -> bytes:
-    deadline = time.monotonic() + FEED_DEADLINE
+class FeedRejected(requests.RequestException):
+    """Too many redirects, or a redirect off http(s); treated as a dead feed."""
+
+
+def _check_deadline(deadline: float) -> None:
+    if time.monotonic() > deadline:
+        raise FeedTooLarge(f"feed took over {FEED_DEADLINE}s")
+
+
+def _read_capped(resp, deadline: float) -> bytes:
+    """read1 returns as soon as any bytes arrive, unlike a sized read, which
+    blocks until the whole chunk fills, so a drip can't stall past the checks."""
     buf = bytearray()
-    for chunk in resp.iter_content(chunk_size=64 * 1024):
+    while True:
+        chunk = resp.read1(64 * 1024)
+        if not chunk:
+            return bytes(buf)
         buf += chunk
         if len(buf) > FEED_MAX_BYTES:
             raise FeedTooLarge(f"body over {FEED_MAX_BYTES} bytes")
-        if time.monotonic() > deadline:
-            raise FeedTooLarge(f"body took over {FEED_DEADLINE}s")
-    return bytes(buf)
+        _check_deadline(deadline)
+
+
+_REDIRECTS = (301, 302, 303, 307, 308)
+
+
+def _get_capped(url: str) -> tuple[int, dict, bytes]:
+    """GET a feed with urllib3, following redirects by hand. requests reads a
+    redirect's whole body, uncapped, even with allow_redirects=False; here each
+    3xx is closed unread. One deadline covers every hop.
+    Returns (status, headers, body)."""
+    deadline = time.monotonic() + FEED_DEADLINE
+    timeout = urllib3.Timeout(connect=FEED_TIMEOUT[0], read=FEED_TIMEOUT[1])
+    try:
+        with urllib3.PoolManager(headers={"User-Agent": feedparser.USER_AGENT}) as pool:
+            for _ in range(FEED_MAX_REDIRECTS + 1):
+                if urlsplit(url).scheme not in ("http", "https"):
+                    raise FeedRejected(f"not an http(s) URL: {url}")
+                resp = pool.request("GET", url, preload_content=False, redirect=False,
+                                    retries=False, timeout=timeout)
+                try:
+                    if resp.status in _REDIRECTS and resp.headers.get("location"):
+                        url = urljoin(url, resp.headers["location"])
+                        _check_deadline(deadline)
+                        continue
+                    if resp.status >= 400:
+                        raise requests.HTTPError(f"HTTP {resp.status} for {url}")
+                    return resp.status, dict(resp.headers), _read_capped(resp, deadline)
+                finally:
+                    resp.close()  # drops the connection without reading the rest
+    except requests.RequestException:
+        raise  # ours, and an OSError subclass, so it must come first
+    except (urllib3.exceptions.HTTPError, OSError) as exc:
+        raise requests.ConnectionError(f"{type(exc).__name__}: {exc}") from exc
+    raise FeedRejected(f"over {FEED_MAX_REDIRECTS} redirects")
 
 
 def _dead_feed(url: str, exc: Exception):
@@ -62,16 +112,13 @@ def _dead_feed(url: str, exc: Exception):
 
 def _parse_feed(url: str):
     try:
-        with requests.get(url, timeout=FEED_TIMEOUT, stream=True,
-                          headers={"User-Agent": feedparser.USER_AGENT}) as resp:
-            resp.raise_for_status()
-            body = _read_capped(resp)
+        status, headers, body = _get_capped(url)
     except requests.RequestException as exc:
         return _dead_feed(url, exc)
     # A stream, never bare bytes: feedparser open()s a bytes argument as a
     # local filename first, so a body like b"/etc/passwd" would read that file.
-    parsed = feedparser.parse(io.BytesIO(body), response_headers=dict(resp.headers))
-    parsed["status"] = resp.status_code
+    parsed = feedparser.parse(io.BytesIO(body), response_headers=headers)
+    parsed["status"] = status
     return parsed
 
 

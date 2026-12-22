@@ -1,6 +1,12 @@
-"""_parse_feed caps a feed's body in size and wall time, and never lets
-feedparser treat the body as a filename."""
-from unittest.mock import MagicMock, patch
+"""_parse_feed caps a feed in size and wall time (redirects included) and never
+lets feedparser treat the body as a filename. Runs against a real local HTTP
+server, because the bugs these guard against live in how the socket is read."""
+import gzip
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+import pytest
 
 from news import fetch
 
@@ -9,40 +15,134 @@ RSS = (b'<?xml version="1.0"?><rss version="2.0"><channel><title>t</title>'
        b'</channel></rss>')
 
 
-def _resp(chunks, status=200):
-    resp = MagicMock()
-    resp.__enter__.return_value = resp
-    resp.status_code = status
-    resp.headers = {"content-type": "application/rss+xml"}
-    resp.iter_content.return_value = iter(chunks)
-    return resp
+class _Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, *args):
+        pass
+
+    def _send(self, status, body=b"", headers=()):
+        self.send_response(status)
+        for k, v in headers:
+            self.send_header(k, v)
+        if not any(k.lower() == "transfer-encoding" for k, _ in headers):
+            self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _drip(self, chunked: bool):
+        """One byte every 0.2s, forever (until the client hangs up)."""
+        self.send_response(200)
+        if chunked:
+            self.send_header("Transfer-Encoding", "chunked")
+        else:
+            self.send_header("Content-Length", str(10_000_000))
+        self.end_headers()
+        while True:
+            self.wfile.write(b"1\r\nx\r\n" if chunked else b"x")
+            self.wfile.flush()
+            time.sleep(0.2)
+
+    def do_GET(self):
+        try:
+            p = self.path
+            if p == "/rss":
+                self._send(200, RSS, [("Content-Type", "application/rss+xml")])
+            elif p == "/rss-gzip":
+                self._send(200, gzip.compress(RSS), [("Content-Encoding", "gzip")])
+            elif p == "/path-body":
+                self._send(200, b"/etc/passwd")
+            elif p == "/big":
+                self._send(200, b"x" * 5000)
+            elif p == "/drip":
+                self._drip(chunked=False)
+            elif p == "/drip-chunked":
+                self._drip(chunked=True)
+            elif p == "/redirect":
+                self._send(302, b"", [("Location", "/rss")])
+            elif p == "/redirect-stalled-body":
+                # Promises a 10 MB redirect body, sends a few bytes, then stalls.
+                self.send_response(302)
+                self.send_header("Location", "/rss")
+                self.send_header("Content-Length", str(10_000_000))
+                self.end_headers()
+                self.wfile.write(b"x" * 10)
+                self.wfile.flush()
+                time.sleep(30)
+            elif p == "/loop":
+                self._send(302, b"", [("Location", "/loop")])
+            elif p == "/to-file":
+                self._send(302, b"", [("Location", "file:///etc/passwd")])
+            else:
+                self._send(404)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
 
 
-def test_normal_feed_parses():
-    with patch("news.fetch.requests.get", return_value=_resp([RSS[:50], RSS[50:]])) as get:
-        parsed = fetch._parse_feed("https://example.com/feed")
-    assert get.call_args.kwargs["stream"] is True
+@pytest.fixture(scope="module")
+def server():
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    srv.daemon_threads = True
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    yield f"http://127.0.0.1:{srv.server_address[1]}"
+    srv.shutdown()
+
+
+@pytest.fixture(autouse=True)
+def tight_limits(monkeypatch):
+    monkeypatch.setattr(fetch, "FEED_TIMEOUT", (2, 2))
+    monkeypatch.setattr(fetch, "FEED_DEADLINE", 1)
+    monkeypatch.setattr(fetch, "FEED_MAX_BYTES", 1000)
+
+
+def _timed(url):
+    t0 = time.monotonic()
+    parsed = fetch._parse_feed(url)
+    return parsed, time.monotonic() - t0
+
+
+def test_normal_feed_parses(server):
+    parsed = fetch._parse_feed(server + "/rss")
     assert [e.title for e in parsed.entries] == ["Hello"]
     assert parsed["status"] == 200
 
 
-def test_oversized_feed_is_dead(monkeypatch):
-    monkeypatch.setattr(fetch, "FEED_MAX_BYTES", 100)
-    with patch("news.fetch.requests.get", return_value=_resp([b"x" * 60] * 10)):
-        parsed = fetch._parse_feed("https://example.com/feed")
-    assert parsed.entries == [] and parsed.bozo
-    assert isinstance(parsed.bozo_exception, fetch.FeedTooLarge)
+def test_gzip_feed_is_decoded(server):
+    assert [e.title for e in fetch._parse_feed(server + "/rss-gzip").entries] == ["Hello"]
 
 
-def test_slow_drip_feed_is_dead(monkeypatch):
-    clock = iter(range(0, 1000, 30))  # each monotonic() call advances 30s
-    monkeypatch.setattr(fetch.time, "monotonic", lambda: next(clock))
-    with patch("news.fetch.requests.get", return_value=_resp([b"x"] * 10)):
-        parsed = fetch._parse_feed("https://example.com/feed")
+def test_body_that_is_a_path_is_not_opened(server):
+    parsed = fetch._parse_feed(server + "/path-body")
+    assert parsed.entries == [] and "root:" not in str(parsed)
+
+
+def test_oversized_feed_is_dead(server):
+    parsed = fetch._parse_feed(server + "/big")
     assert parsed.entries == [] and isinstance(parsed.bozo_exception, fetch.FeedTooLarge)
 
 
-def test_body_that_is_a_path_is_not_opened():
-    with patch("news.fetch.requests.get", return_value=_resp([b"/etc/passwd"])):
-        parsed = fetch._parse_feed("https://example.com/feed")
-    assert parsed.entries == [] and "root:" not in str(parsed)
+@pytest.mark.parametrize("path", ["/drip", "/drip-chunked"])
+def test_dripping_feed_hits_the_deadline(server, path):
+    parsed, elapsed = _timed(server + path)
+    assert isinstance(parsed.bozo_exception, fetch.FeedTooLarge)
+    assert elapsed < 1.8  # deadline 1s + one drip interval, not a 64 KB fill
+
+
+def test_redirect_is_followed(server):
+    assert [e.title for e in fetch._parse_feed(server + "/redirect").entries] == ["Hello"]
+
+
+def test_redirect_body_is_not_read(server):
+    parsed, elapsed = _timed(server + "/redirect-stalled-body")
+    assert [e.title for e in parsed.entries] == ["Hello"]
+    assert elapsed < 1.5  # reading the stalled body would wait out the 2s read timeout
+
+
+def test_redirect_loop_is_dead(server):
+    parsed = fetch._parse_feed(server + "/loop")
+    assert isinstance(parsed.bozo_exception, fetch.FeedRejected)
+
+
+def test_redirect_off_http_is_dead(server):
+    parsed = fetch._parse_feed(server + "/to-file")
+    assert isinstance(parsed.bozo_exception, fetch.FeedRejected)
